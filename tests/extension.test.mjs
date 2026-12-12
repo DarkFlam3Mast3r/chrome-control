@@ -4,6 +4,8 @@ import { webcrypto } from "node:crypto";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { dispatch } from "../chrome-control/extension/commands.mjs";
+import { createSession } from "../chrome-control/extension/session.mjs";
+import { releaseTemporaryTab, trackTabChange } from "../chrome-control/extension/targets.mjs";
 import { runOnPage } from "../chrome-control/extension/page.mjs";
 import { accessSettings } from "../chrome-control/extension/sites.mjs";
 
@@ -92,6 +94,30 @@ test("article readiness ignores surrounding navigation and accepts short real ar
   window.close();
 });
 
+test("a temporary reader waits for the whole text to settle before creating its first snapshot", async () => {
+  const { window, run } = page();
+  await new Promise(resolve => window.addEventListener("load", resolve, { once: true }));
+  const article = window.document.querySelector("article");
+  const read = () => run({ action: "read-start", settleMs: 750 });
+  let now = 1000;
+  window.Date.now = () => now;
+  article.textContent = "A".repeat(12000) + "首句";
+  assert.equal(read().matched, false);
+  now += 500;
+  article.textContent = "A".repeat(12000) + "末句";
+  assert.equal(read().matched, false);
+  now += 500;
+  assert.equal(read().matched, false);
+  assert.equal(window.__codexChromeReads.size, 0);
+  now += 250;
+  const first = read();
+  assert.equal(first.matched, true);
+  assert.equal(window.__codexChromeCandidate, undefined);
+  const tail = run({ action: "read", offset: first.nextOffset, snapshotId: first.snapshotId });
+  assert.equal(tail.text, "末句");
+  window.close();
+});
+
 test("a chunk boundary preserves emoji for the native UTF-8 transport", () => {
   const { window, run } = page();
   const text = "字".repeat(11999) + "🌱结尾";
@@ -152,7 +178,15 @@ function mockChrome() {
       origins.every(o => grant.has(o) || grant.has(o.split("://")[0] + "://*/*")) },
     extension: { isAllowedFileSchemeAccess: async () => false },
     tabs: { get: async id => tabs.find(t => t.id === id),
-      onActivated: tabEvent(), onUpdated: tabEvent(), onRemoved: tabEvent(),
+      onActivated: tabEvent(), onUpdated: tabEvent(), onRemoved: tabEvent(), onMoved: tabEvent(),
+      onDetached: tabEvent(), onReplaced: tabEvent(),
+      remove: async id => {
+        const index = tabs.findIndex(tab => tab.id === id);
+        if (index < 0) throw new Error("No tab with id: " + id);
+        calls.push({ remove: id });
+        tabs.splice(index, 1);
+        await api.tabs.onRemoved.fire(id);
+      },
       query: async ({ active, lastFocusedWindow, currentWindow, url: patterns }) => tabs.filter(t => {
         if (active && !t.active || (lastFocusedWindow || currentWindow) && t.windowId !== lastWindow) return false;
         if (!patterns) return true;
@@ -195,7 +229,7 @@ test("global access requires browser consent and works on newly selected ordinar
   assert.deepEqual(await visibleIds(), [7, 8]);
   api.scripting.executeScript = async ({ target, args }) => {
     assert.equal(target.tabId, 8);
-    assert.equal(args[2], true);
+    assert.equal(args[2], false);
     return [{ frameId: 0, documentId: "d8", result: { text: "第二站" } }];
   };
   assert.equal((await dispatch(api, { action: "read", tabId: 8 })).text, "第二站");
@@ -362,6 +396,167 @@ test("quiet open does not start a new foreground window when Chrome has no norma
   assert.deepEqual(calls, []);
 });
 
+test("temporary reads isolate concurrent owners, preserve existing tabs and reject stale tokens", async () => {
+  const { api, tabs, calls } = mockChrome();
+  const open = address => dispatch(api, { action: "open-temporary", url: address });
+  const close = (tabId, closeToken) => dispatch(api, { action: "close", tabId, closeToken });
+  assert.equal((await open(url)).closeToken, undefined);
+  await assert.rejects(open(tabs[1].url), /SITE_NOT_SHARED/);
+  assert.deepEqual(calls, []);
+  const article = url + "?quiet";
+  const [a, b] = await Promise.all([open(article), open(article)]);
+  assert.notEqual(a.closeToken, b.closeToken);
+  assert.notEqual(a.tabId, b.tabId);
+  await assert.rejects(close(b.tabId, a.closeToken), /TAB_NOT_OWNED/);
+  await assert.rejects(close(7, a.closeToken), /TAB_NOT_OWNED/);
+  const retained = await dispatch(api, { action: "open-background", url: article });
+  assert.equal(retained.reused, false);
+  assert.equal((await close(a.tabId, a.closeToken)).closed, true);
+  await assert.rejects(close(a.tabId, a.closeToken), /TAB_NOT_OWNED/);
+  assert.equal((await close(b.tabId, b.closeToken)).closed, true);
+  assert.equal((await open(article)).tabId, retained.tabId);
+  assert.deepEqual(calls.filter(c => c.remove), [{ remove: a.tabId }, { remove: b.tabId }]);
+  assert.equal(tabs.find(t => t.active).id, 7);
+});
+
+test("failed storage writes clean up only the newly created temporary page", async () => {
+  const { api, grant, shared, tabs, calls } = mockChrome();
+  grant.add("https://*/*").add("http://*/*");
+  shared.allSites = true;
+  api.storage.session.set = async () => { throw new Error("STORAGE_FAILURE"); };
+  await assert.rejects(dispatch(api, { action: "open-temporary", url: "https://another.example.test/" }), /STORAGE_FAILURE/);
+  assert.deepEqual(tabs.map(t => t.id), [7, 8, 9]);
+  assert.deepEqual(calls.filter(c => c.remove), [{ remove: 10 }]);
+});
+
+test("temporary cleanup leaves adopted, pinned, audible, moved and redirected tabs alone", async () => {
+  const { api, calls } = mockChrome();
+  for (const [index, changed] of [
+    { active: true }, { highlighted: true }, { pinned: true }, { audible: true }, { groupId: 3 },
+    { windowId: 5 }, { url: url + "#new" }, { pendingUrl: url + "?other" }
+  ].entries()) {
+    const opened = await dispatch(api, { action: "open-temporary", url: url + "?source=" + index });
+    Object.assign(await api.tabs.get(opened.tabId), changed);
+    await assert.rejects(dispatch(api, { action: "close", tabId: opened.tabId, closeToken: opened.closeToken }),
+      /TAB_NOT_OWNED|TAB_PROTECTED|TARGET_CHANGED/);
+    releaseTemporaryTab(opened.tabId);
+  }
+  const redirected = await dispatch(api, { action: "open-temporary", url: url + "?redirect" });
+  trackTabChange(redirected.tabId, { url: url + "?another" });
+  await assert.rejects(dispatch(api, { action: "close", ...redirected, url: redirected.requestedUrl }), /INVALID_TARGET/);
+  await assert.rejects(dispatch(api, { action: "close", tabId: redirected.tabId, closeToken: redirected.closeToken }),
+    /TAB_NOT_OWNED/);
+  assert.ok(!calls.some(c => c.remove));
+});
+
+test("duplicate titles are ordered by window and position before closing a named tab", async () => {
+  const { api, tabs } = mockChrome();
+  tabs[0].index = 6;
+  tabs.push({ ...tabs[0], id: 10, active: false, windowId: 2, index: 0 },
+            { ...tabs[0], id: 11, active: false, index: 1 });
+  const result = await dispatch(api, { action: "locate", value: tabs[0].title });
+  assert.deepEqual(result.tabs.map(t => [t.id, t.windowId, t.index]), [[11, 1, 1], [7, 1, 6], [10, 2, 0]]);
+});
+
+test("manual close matches an exact URL and ID and never treats a title as a URL", async () => {
+  const { api, tabs, calls } = mockChrome();
+  const close = expected => dispatch(api, { action: "close", tabId: 8, url: expected });
+  const target = tabs[1];
+  await assert.rejects(close(undefined), /INVALID_TARGET/);
+  await assert.rejects(close(target.title), /TARGET_CHANGED/);
+  await assert.rejects(close(target.url + "?old"), /TARGET_CHANGED/);
+  target.pendingUrl = url;
+  await assert.rejects(close(target.url), /TARGET_CHANGED/);
+  delete target.pendingUrl;
+  target.pinned = true;
+  await assert.rejects(close(target.url), /TAB_PROTECTED/);
+  target.pinned = false;
+  assert.equal((await close(target.url)).closed, true);
+  assert.equal((await close(target.url)).reason, "TAB_NOT_FOUND");
+  assert.deepEqual(calls, [{ remove: 8 }]);
+});
+
+test("system power requests allow the display to sleep and always have an end", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const { api } = mockChrome();
+  const power = [];
+  api.runtime = { getManifest: () => ({ version: "1.5.0" }) };
+  api.power = { requestKeepAwake: mode => power.push(mode), releaseKeepAwake: () => power.push("release") };
+  const session = createSession(api);
+  const awake = minutes => session.run({ action: "awake", minutes });
+  const state = async () => (await session.run({ action: "status" })).power;
+  assert.equal((await state()).holding, false);
+  await session.run({ action: "read", tabId: 7 });
+  await assert.rejects(session.run({ action: "read", tabId: 8 }), /SITE_NOT_SHARED/);
+  assert.deepEqual(power, ["system", "release", "system", "release"]);
+  await assert.rejects(awake(121), /INVALID_DURATION/);
+  assert.equal((await awake(1)).until, new Date(61000).toISOString());
+  await session.run({ action: "read", tabId: 7 });
+  t.mock.timers.tick(60000);
+  assert.equal((await state()).holding, false);
+  assert.equal(power.length, 6);
+  await awake(10);
+  let finish;
+  const inject = api.scripting.executeScript;
+  api.scripting.executeScript = () => new Promise(resolve => { finish = resolve; });
+  const inFlight = session.run({ action: "read", tabId: 7 });
+  await new Promise(resolve => setImmediate(resolve));
+  await awake(0);
+  assert.equal((await state()).holding, true);
+  t.mock.timers.tick(20000);
+  assert.equal((await state()).holding, false);
+  finish([{ frameId: 0, documentId: "d", result: { text: "done" } }]);
+  await inFlight;
+  api.scripting.executeScript = inject;
+  await awake(5);
+  session.disconnect();
+  assert.deepEqual(await state(), { supported: true, holding: false, until: null });
+  assert.deepEqual(power, Array.from({ length: 5 }, () => ["system", "release"]).flat());
+  delete api.power;
+  const unavailable = createSession(api);
+  await assert.rejects(unavailable.run({ action: "awake", minutes: 10 }), /POWER_UNAVAILABLE/);
+  assert.ok((await unavailable.run({ action: "read", tabId: 7 })).text);
+});
+
+test("power stays on between reader commands and releases on close, cancellation or disconnect", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1000 });
+  const { api } = mockChrome();
+  const power = [];
+  api.power = { requestKeepAwake: mode => power.push(mode), releaseKeepAwake: () => power.push("release") };
+  const session = createSession(api);
+  const open = () => session.run({ action: "open-temporary", url: url + "?background" });
+  const { tabId, closeToken } = await open();
+  t.mock.timers.tick(500);
+  api.scripting.executeScript = async () => [{ frameId: 0, documentId: "d", result: { matched: true, text: "正文" } }];
+  await session.run({ action: "read-start", tabId });
+  t.mock.timers.tick(2750);
+  assert.deepEqual(power, ["system"]);
+  await session.run({ action: "close", tabId, closeToken });
+  assert.deepEqual(power, ["system", "release"]);
+  const cancelled = await open();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(power, ["system", "release", "system", "release"]);
+  const interrupted = await open();
+  session.disconnect();
+  t.mock.timers.tick(5000);
+  assert.deepEqual(power, ["system", "release", "system", "release", "system", "release"]);
+  for (const tab of [cancelled, interrupted]) releaseTemporaryTab(tab.tabId);
+});
+
+test("frozen and discarded pages are diagnosed and a temporary reader can use a fresh copy", async () => {
+  const { api, tabs } = mockChrome();
+  for (const flag of ["frozen", "discarded"]) {
+    tabs[0][flag] = true;
+    const located = await dispatch(api, { action: "locate", value: url });
+    assert.equal(located.tabs[0][flag], true);
+    await assert.rejects(dispatch(api, { action: "read-start", tabId: 7 }), new RegExp("TAB_" + flag.toUpperCase()));
+    const fresh = await dispatch(api, { action: "open-temporary", url });
+    assert.notEqual(fresh.tabId, 7);
+    await dispatch(api, { action: "close", tabId: fresh.tabId, closeToken: fresh.closeToken });
+    delete tabs[0][flag];
+  }
+});
+
 test("reuses an individually shared background tab across windows without focusing it", async () => {
   const { api, tabs, calls } = mockChrome();
   tabs[0].windowId = 2;
@@ -446,6 +641,26 @@ test("foreground-only operations stop if the target becomes hidden during inject
   Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
   assert.equal(run({ action: "fill", ref: term.ref, value: "wrong" }, url, true).error, "TAB_NOT_CURRENT");
   assert.equal(window.document.querySelector("#q").value, "");
+});
+
+test("a hidden current-page read is discarded if the selected tab changes while injecting", async () => {
+  const { api, shared, tabs, grant } = mockChrome();
+  delete shared["site:" + new URL(url).origin];
+  shared.allSites = true;
+  grant.add("https://*/*");
+  grant.add("http://*/*");
+  const { run, window } = page();
+  Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
+  const inject = async ({ args }) => [{ frameId: 0, documentId: "d", result: run(...args) }];
+  api.scripting.executeScript = inject;
+  assert.match((await dispatch(api, { action: "read", tabId: 7 })).text, /最后一段/);
+  assert.ok((await dispatch(api, { action: "controls", tabId: 7 })).controls.length);
+  api.scripting.executeScript = async options => {
+    tabs[0].active = false;
+    tabs[1].active = true;
+    return inject(options);
+  };
+  await assert.rejects(dispatch(api, { action: "read", tabId: 7 }), /TAB_NOT_CURRENT/);
 });
 
 test("the popup preserves website choices and shows file recovery only on a blocked file", async () => {
@@ -575,7 +790,7 @@ test("manifest declares tab lookup, websites and local files at install with a f
   const hash = await webcrypto.subtle.digest("SHA-256", Buffer.from(m.key, "base64"));
   const id = Buffer.from(hash).toString("hex").slice(0, 32).replace(/./g, c => String.fromCharCode(97 + parseInt(c, 16)));
   assert.equal(id, "bijbehalbilfcmgoedjidbgmjjanokah");
-  assert.deepEqual(m.permissions.slice().sort(), ["activeTab", "nativeMessaging", "scripting", "storage", "tabs"]);
+  assert.deepEqual(m.permissions.slice().sort(), ["activeTab", "nativeMessaging", "power", "scripting", "storage", "tabs"]);
   assert.deepEqual(m.host_permissions.slice().sort(), ["file:///*", "http://*/*", "https://*/*"]);
   assert.ok(!m.optional_permissions && !m.optional_host_permissions && !m.externally_connectable && !m.content_scripts);
 });
@@ -597,7 +812,7 @@ test("one site grant and one native port cover a sequence of commands until revo
   api.storage.local.set = async record => Object.assign(shared, record);
   api.storage.local.remove = async key => { delete shared[key]; };
   api.runtime = {
-    onStartup: event(), onInstalled: event(), onMessage: event(), getURL: name => "chrome-extension://test/" + name,
+    onStartup: event(), onInstalled: event(), onSuspend: event(), onMessage: event(), getURL: name => "chrome-extension://test/" + name,
     connectNative() { connections++; return port; },
     sendMessage: msg => new Promise(resolve => api.runtime.onMessage.fire(msg, { url: api.runtime.getURL("popup.html") }, resolve))
   };
@@ -656,6 +871,15 @@ test("one site grant and one native port cover a sequence of commands until revo
     grant.add("https://*/*");
     await api.runtime.onInstalled.fire({ reason: "install" });
     assert.equal((await accessSettings(api)).allSites, true);
+    for (const event of ["activated", "moved"]) {
+      const { tabId, closeToken } = (await command(event, { action: "open-temporary", url: url + "?" + event })).data;
+      assert.ok(closeToken);
+      if (event === "activated") await api.tabs.onActivated.fire({ tabId, windowId: 1 });
+      else await api.tabs.onMoved.fire(tabId, { windowId: 1, fromIndex: 3, toIndex: 2 });
+      const close = await command("close-" + event, { action: "close", tabId, closeToken });
+      assert.equal(close.error, "TAB_NOT_OWNED");
+      assert.ok(await api.tabs.get(tabId));
+    }
     await api.runtime.onInstalled.fire({ reason: "update" });
     assert.equal(shared.allSites, true);
     assert.equal(prompts, 1);

@@ -13,7 +13,37 @@
 
 从旧版升级时，将新版技能文件复制到原安装目录，用 `scripts/setup.ps1 -UpdateOnly` 更新已注册的本机程序。在 `chrome://extensions` 找到「Chrome 网页控制」，点一次刷新。如果 Chrome 要求确认新增权限，确认后启用。运行 `status`，核对返回的 `version` 与本技能 [extension/manifest.json](../extension/manifest.json) 中的版本一致。升级保留之前的全站或逐站模式，以及排除的网站。
 
-`open URL` 默认后台打开。已有同一网址且可读取时，直接复用；技能刚创建且仍在加载的标签也可复用。若同一网址只在一个未共享的后台标签中打开，技能会另开后台标签，保留原页状态。全站模式下，技能为链接新建的后台标签可在相同来源等待、读取和选句。用户选中过该标签、离开该来源、关闭标签或重启 Chrome 后，该后台访问资格结束。单独授权的网站沿用原授权。
+`open URL` 默认后台打开并保留标签。已有同一网址且可读取时，直接复用。若同一网址只在一个未共享的后台标签中打开，技能会另开后台标签。全站模式下，技能新开的后台标签可在相同来源等待、读取、选句、滚动和列控件。用户选中过该标签、离开该来源、关闭标签或重启 Chrome 后，该后台访问资格结束。单独授权的网站沿用原授权。
+
+## 临时标签与电源
+
+`read-url.ps1` 只对新开的普通网页申请关闭令牌。读完全部分页或等待失败后尝试清理，已打开的本地文件和复用的标签会保留。需要 PDF 阅读器接手时保留页面，读取结束后可用回执中的 `cleanup.closeToken` 清理。使用 `-KeepOpen` 可直接保留页面。
+
+例如，要在后台列出网页的全部控件，可在技能目录中运行以下命令。先等页面载入，再逐页列出控件。异步加载的页面还可用 `wait TAB text '完成' 10000` 等待目标文字。令牌只属于本次新开的后台标签。扩展重启、页面跳转或用户接管后，旧令牌失效。
+
+```powershell
+$cc = Join-Path (Get-Location) 'scripts\chrome.ps1'
+$opened = & $cc open 'https://example.com/' --temporary | ConvertFrom-Json
+if (-not $opened.ok) { throw $opened.error }
+$tab = $opened.data
+try {
+    $ready = & $cc wait $tab.tabId ready 10000 | ConvertFrom-Json
+    if (-not $ready.ok) { throw $ready.error }
+    $offset = 0
+    do {
+        $page = & $cc controls $tab.tabId $offset | ConvertFrom-Json
+        if (-not $page.ok) { throw $page.error }
+        $page.data.controls
+        $offset = $page.data.nextOffset
+    } while ($null -ne $offset)
+} finally {
+    if (-not $tab.reused -and $tab.closeToken) {
+        & $cc close $tab.tabId --token $tab.closeToken
+    }
+}
+```
+
+扩展使用 `chrome.power` 的 `system` 级别在运行网页操作时防止系统自动睡眠，允许屏幕关闭。临时阅读和长文分页时，相邻步骤之间最多保持 3 秒。需要覆盖更长的空档时用 `awake 分钟数`，范围 1–120。每次设置会替换之前的期限。`awake off` 结束定时请求，正在执行的网页操作仍会在完成后自行释放。`status` 的 `data.power` 返回接口是否可用（`supported`）、是否持有请求（`holding`）和定时截止时间（`until`，UTC）。系统已睡眠时需先恢复运行。[Chrome 电源管理](https://developer.chrome.com/docs/extensions/reference/api/power)
 
 ## 连接诊断
 
@@ -28,6 +58,10 @@
 | `PROFILE_BUSY` | 已有另一个 Chrome 配置连接。仅在要使用的配置启用此扩展，再点「重新连接」。 |
 | `SITE_NOT_SHARED` 或 `open` 返回 `siteShared: false` | 检查弹窗显示的实际网站及排除状态。全站模式可用 `status` 核对；逐站模式以落地页的授权为准。Chrome 设置页和应用商店等受保护页面不支持扩展注入。 |
 | `TAB_NOT_CURRENT` | 当前命令需要选中目标标签。用户只要读链接时可用 `open URL` 获取可后台读取的目标；需要操作原标签时以用户指定的前台或网站授权为准。 |
+| `TAB_FROZEN` / `TAB_DISCARDED` | `locate` 的 `frozen` 和 `discarded` 表示页面被冻结或已被回收。只需读链接可重新调用 `read-url.ps1`，它会避开这些页面。原页表单等状态依赖该页恢复运行。[Chrome 标签状态](https://developer.chrome.com/docs/extensions/reference/api/tabs) |
+| `TAB_NOT_OWNED` / `TAB_PROTECTED` / `TARGET_CHANGED` | 目标已被接管、已固定、正在跳转或与原记录不同。停止清理。需要手动关闭时，由用户明确指定目标后再重新定位。 |
+| `cleanup.reason` 为 `NO_CLOSE_TOKEN` | 这次阅读保留了标签。检查本机程序和扩展版本，更新后刷新一次扩展。 |
+| `POWER_UNAVAILABLE` | 当前浏览器未提供电源接口，普通网页操作仍可使用。先核对已加载扩展的版本和权限。 |
 | `EXTENSION_RELOAD_REQUIRED` | 在扩展管理页刷新「Chrome 网页控制」，再看 `status` 中的版本。旧扩展收到新版静默打开命令时会停止。 |
 | `NO_BACKGROUND_WINDOW` | 当前没有可容纳后台标签的普通 Chrome 窗口。下次已有普通窗口时继续。 |
 | `FILE_ACCESS_REQUIRED` | 在当前文件标签的弹窗点「扩展详情」，开启 Chrome 的「允许访问文件网址」后重试。[Chrome 文件访问权限](https://developer.chrome.com/docs/extensions/develop/concepts/declare-permissions#allow-access) |
@@ -35,7 +69,7 @@
 | `TAB_NOT_FOUND` / `AMBIGUOUS_TAB` / `TARGET_CHANGED` | 用完整标题或实际网址重新定位，核对所选窗口。 |
 | `PDF_VIEWER_REQUIRED` / `BROWSER_UI_REQUIRED` | 通过 PDF 工具、已授权的 DevTools 会话或可见界面继续，按[特殊标签说明](tab-types.md)识别可用操作。 |
 | `WAIT_TIMEOUT` | 指定时间内未满足条件。读取目标标签的实际内容，检查是否跳转、文字有无变化或内容尚在加载。 |
-| `NO_PAGE_TEXT` / `CONTENT_NOT_READY` / `EXPECTED_TEXT_MISSING` | 等待结束时，正文仍为空、仍在加载，或尚未出现指定文字。用回执的 `tabId` 和 `detail` 中的实际网址核对页面，可在原标签再运行 `read-start`。 |
+| `NO_PAGE_TEXT` / `CONTENT_NOT_READY` / `EXPECTED_TEXT_MISSING` | 正文仍为空、仍在加载，或指定文字尚未出现。慢网页可用 `-TimeoutMs 30000` 延长等待。若标签保留，可在同一标签继续运行 `read-start`。 |
 | `SNAPSHOT_EXPIRED` / `SNAPSHOT_REQUIRED` / `SNAPSHOT_LIMIT` | 读取长文时传回同一份 `snapshotId`。读完或两分钟未续读后快照释放；失效时从头读取。单个文档最多保留八份未完成的快照。 |
 | `TEXT_NOT_UNIQUE` / `TEXT_NOT_FOUND` | 读取正文，使用原句。重复出现时在 `select-text` 最后提供从 1 开始的序号。它建立原生 DOM 选区，依赖真实鼠标拖动的阅读器须另行核实。 |
 | `SCREENSHOT_TAB_NOT_VISIBLE` / `SCREENSHOT_TARGET_CHANGED` | Chrome 只能截取窗口中所选标签的可见区域。静默任务保持原标签，在相同目标可见时再截图。 |
@@ -53,7 +87,7 @@ powershell.exe -NoProfile -File '本技能目录\scripts\read-url.ps1' 'https://
 
 注册表、脚本或管道访问在沙箱里明确被拒时，为这条读取命令申请一次 `require_escalated`。审批通过后直接读取目标链接，`status` 留给只查连接的任务。若宿主或用户拒绝这次审批，报告该结果。`SITE_NOT_SHARED` 是 Chrome 的网站授权结果，应尊重弹窗中已有的选择。
 
-失败回执的 `stage` 表示停在 `open`、`wait` 还是 `read`。已取得的标签 ID 会随错误返回。已打开的页面可以用这个 ID 继续等待或读取。若返回 `OUTCOME_UNKNOWN`，先按目标网址检查已有标签，核实上一步是否完成。
+失败回执的 `stage` 表示停在 `open`、`wait` 还是 `read`。已取得的标签 ID 会随错误返回。结合 `cleanup` 判断页面是否还在。若返回 `OUTCOME_UNKNOWN`，先按目标网址检查已有标签，核实上一步是否完成。
 
 如需停用，在 Chrome 的扩展管理页停用或移除「Chrome 网页控制」即可断开。彻底卸载时，可一并移除上述名称的当前用户注册项和本机程序目录。
 

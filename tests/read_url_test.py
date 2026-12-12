@@ -10,7 +10,9 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[1] / "chrome-control/scripts"
 URL = "https://example.test/article?a=1&b=2#one"
 DOC = "document-41"
-OPEN = {"ok": True, "data": {"tabId": 41, "requestedUrl": URL, "siteShared": True}}
+OPEN = {"ok": True, "data": {"tabId": 41, "requestedUrl": URL, "siteShared": True, "reused": True}}
+TEMP = {"ok": True, "data": {**OPEN["data"], "reused": False, "closeToken": "test-ownership"}}
+CLOSED = {"ok": True, "data": {"tabId": 41, "closed": True}}
 SNAP = "snapshot-41"
 STUB = r"""
 $ErrorActionPreference = 'Stop'
@@ -83,9 +85,11 @@ class ReadUrlTest(unittest.TestCase):
         for shell in ["powershell.exe", "pwsh.exe"]:
             with self.subTest(shell=shell):
                 prefix = "正" * 12000
-                replies = [OPEN, chunk(prefix, 0, 12002, 12000), chunk("末段", 12000, 12002, None)]
+                replies = [TEMP, chunk(prefix, 0, 12002, 12000), chunk("末段", 12000, 12002, None), CLOSED]
                 result, calls = self.run_reader(replies, shell=shell)
-                self.assertEqual(calls, [["open", URL], ["read-start", "41"], ["read", "41", "12000", DOC, SNAP]])
+                self.assertEqual(calls, [["open", URL, "--temporary"], ["read-start", "41"],
+                                         ["read", "41", "12000", DOC, SNAP], ["close", "41", "--token", "test-ownership"]])
+                self.assertTrue(result["cleanup"]["closed"])
                 self.assertEqual(result["data"]["text"], prefix + "末段")
                 self.assertEqual(result["data"]["url"], URL)
                 self.assertEqual(result["data"]["tabId"], 41)
@@ -112,8 +116,51 @@ class ReadUrlTest(unittest.TestCase):
         result, calls = self.run_reader([OPEN, chunk(value, 0, len(value), None, snapshotId=None)],
                                         arguments=(URL, "-WaitText", value))
         self.assertEqual(result["data"]["text"], value)
-        self.assertEqual(calls, [["open", URL], ["read-start", "41", value]])
+        self.assertEqual(calls, [["open", URL, "--temporary"], ["read-start", "41", value]])
+        self.assertEqual(result["cleanup"]["reason"], "REUSED_TAB")
         self.assertNotIn("snapshotId", result["data"])
+
+    def test_keep_open_and_long_wait_use_one_tab(self):
+        for shell in ["powershell.exe", "pwsh.exe"]:
+            with self.subTest(shell=shell):
+                result, calls = self.run_reader(
+                    [TEMP, {"ok": False, "error": "EXPECTED_TEXT_MISSING"}, chunk("就绪", 0, 2, None)],
+                    arguments=(URL, "-WaitText", "就绪", "-KeepOpen", "-TimeoutMs", "30000"), shell=shell)
+                self.assertEqual(calls, [["open", URL]] + [["read-start", "41", "就绪", "--timeout-ms", "10000"]] * 2)
+                self.assertEqual(result["data"]["text"], "就绪")
+                self.assertEqual(result["cleanup"]["reason"], "KEEP_OPEN")
+
+    def test_temporary_cleanup_preserves_errors_and_successes(self):
+        lost = {"ok": False, "error": "TAB_NOT_OWNED"}
+        for body, close, error in [
+            ([{"ok": False, "error": "WAIT_TIMEOUT"}], CLOSED, "WAIT_TIMEOUT"),
+            ([chunk("首", 0, 2, 1), {"ok": False, "error": "SNAPSHOT_EXPIRED"}], lost, "SNAPSHOT_EXPIRED"),
+            ([chunk("正文", 0, 2, None)], lost, None)
+        ]:
+            with self.subTest(error=error):
+                result, calls = self.run_reader([TEMP, *body, close])
+                self.assertEqual(calls[-1], ["close", "41", "--token", "test-ownership"])
+                self.assertEqual(result.get("error"), error)
+                if not error:
+                    self.assertEqual(result["data"]["text"], "正文")
+                if close is lost:
+                    self.assertEqual(result["cleanup"]["reason"], "TAB_NOT_OWNED")
+                else:
+                    self.assertTrue(result["cleanup"]["closed"])
+
+    def test_old_worker_and_handoffs_never_close_by_id(self):
+        first = chunk("正文", 0, 2, None)
+        old_open = {"ok": True, "data": {"tabId": 41, "requestedUrl": URL, "siteShared": True, "reused": False}}
+        result, calls = self.run_reader([{"ok": False, "error": "EXTENSION_RELOAD_REQUIRED"}, old_open, first])
+        self.assertEqual(calls, [["open", URL, "--temporary"], ["open", URL], ["read-start", "41"]])
+        self.assertEqual(result["cleanup"]["reason"], "NO_CLOSE_TOKEN")
+        result, calls = self.run_reader([{"ok": False, "error": "OUTCOME_UNKNOWN"}])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["error"], "OUTCOME_UNKNOWN")
+        result, calls = self.run_reader([TEMP, {"ok": False, "error": "PDF_VIEWER_REQUIRED"}])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["cleanup"]["closeToken"], "test-ownership")
+        self.assertFalse(result["cleanup"]["closed"])
 
     def test_first_read_returns_install_steps_at_the_point_of_failure(self):
         guide = {"extensionDir": "D:/tools/chrome-control/extension", "steps": ["加载已解压的扩展程序"]}
@@ -147,7 +194,8 @@ class ReadUrlTest(unittest.TestCase):
                 self.assertEqual(len(calls), 3)
 
     def test_arguments_cannot_add_browser_actions(self):
-        for args in [(URL, "--focus"), (URL, "--focus", "x"), (URL, "-WaitText", " "), ("C:/test",), ("javascript:test",), ()]:
+        for args in [(URL, "--focus"), (URL, "--focus", "x"), (URL, "-WaitText", " "), (URL, "-TimeoutMs", "120001"),
+                     (URL, "-TimeoutMs", "0"), (URL, "-KeepOpen", "-KeepOpen"), ("C:/test",), ("javascript:test",), ()]:
             with self.subTest(arguments=args):
                 result, calls = self.run_reader([], arguments=args)
                 self.assertFalse(result["ok"])

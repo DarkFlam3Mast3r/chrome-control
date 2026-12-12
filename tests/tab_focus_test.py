@@ -17,12 +17,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = """
-import { dispatch } from "./commands.mjs";
+import { createSession } from "./session.mjs";
 import "./worker.mjs";
 const base = FIXTURE_ORIGIN;
 const file = FIXTURE_FILE;
 chrome.runtime.onInstalled.addListener(async () => {
-  const call = command => dispatch(chrome, command);
+  const session = createSession(chrome);
+  const call = session.run;
   let result;
   try {
     await chrome.storage.local.set({ ["site:" + base]: true });
@@ -78,16 +79,44 @@ chrome.runtime.onInstalled.addListener(async () => {
     const readerRoute = await located(chrome.runtime.getURL("reader.html"));
     const fileRoute = await located(file);
     const blank = await located("about:blank");
+    const existing = await call({action:"open-temporary",url:base+"/reader"});
+    const reread = await call({action:"read-start",tabId:existing.tabId});
+    const writerVisibility = (await state(writing.id))[0].result;
+    const readerVisibility = (await state(target.tabId))[0].result;
+    // Exercise the selected-tab permission, not an explicit per-site grant.
+    await chrome.storage.local.remove("site:"+base);
+    await chrome.windows.update(writing.windowId,{state:"minimized"});
+    for (let i=0;i<20 && (await state(writing.id))[0].result!=="hidden";i++) {
+      await new Promise(r=>setTimeout(r,100));
+    }
+    const minimizedVisibility = (await state(writing.id))[0].result;
+    const hiddenRead = await call({action:"read-start",tabId:writing.id,value:"草稿尚未发送"});
+    const hiddenControls = await call({action:"controls",tabId:writing.id});
+    const temporary = await call({action:"open-temporary",url:base+"/temporary"});
+    const tempRead = await call({action:"read-start",tabId:temporary.tabId});
+    const closed = await call({action:"close",tabId:temporary.tabId,closeToken:temporary.closeToken});
+    const remaining = (await call({action:"locate",value:base+"/temporary"})).tabs.length;
+    const timed = await call({action:"awake",minutes:1});
+    const released = await call({action:"awake",minutes:0});
     result = {allSites,stayed:front.id===writing.id, switches, read:read.text, wait:wait.matched,
+      power:timed.holding && !released.holding,
+      tempClosed:tempRead.text==="第一句，最后一句。" && closed.closed && !remaining,
+      kept:existing.reused && existing.tabId===target.tabId && !existing.closeToken && reread.text===read.text,
       selection:selection.text, reused:reuse.tabId===target.tabId, shot,
       samePendingTab:one.tabId===two.tabId && two.tabId===three.tabId, placeholder, loading,
       firstEdition:first.text+tail.text==="A".repeat(12000)+"OLD",
       nextEdition:latest.text+latestTail.text==="B".repeat(12000)+"NEW",
       fileRead:localWait.text,fileReused:reusedFile.tabId===local.id,fileRoute:fileRoute.route,
       readerLocated:readerRoute.id===reader.id && readerRoute.route==="browser-ui",blankRoute:blank.route,
-      writerVisibility:(await state(writing.id))[0].result, readerVisibility:(await state(target.tabId))[0].result};
+      writerVisibility, readerVisibility, minimizedVisibility,
+      hiddenRead:hiddenRead.matched && hiddenControls.controls.length===1,
+      stillSelected:(await call({action:"locate"})).tabs[0].id===writing.id};
   } catch (e) { result = {error:e.message}; }
+  finally { session.disconnect(); }
   await fetch(base+"/verdict",{method:"POST",body:JSON.stringify(result)});
+  // Close the fixture window normally so the browser releases its profile files.
+  const fixture = (await chrome.tabs.query({windowType:"normal"})).find(tab=>tab.url===base+"/writing");
+  if (fixture) await chrome.windows.remove(fixture.windowId);
 });
 """
 
@@ -122,8 +151,15 @@ class TabFocusTest(unittest.TestCase):
                 elif self.path == "/image.svg":
                     gates["image"].wait(12)
                     body, mime = "<svg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/>", "image/svg+xml"
+                elif self.path == "/temporary":
+                    body = """<article>第一句，</article><script>
+                        fetch('/last-sentence').then(r=>r.text()).then(t=>document.querySelector('article').append(t));
+                        </script>"""
+                elif self.path == "/last-sentence":
+                    Event().wait(0.45)
+                    body, mime = "最后一句。", "text/plain"
                 else:
-                    body = ("<title>写文档</title><textarea>保留的草稿</textarea>" if self.path == "/writing" else
+                    body = ("<title>写文档</title><p>草稿尚未发送</p><textarea>保留的草稿</textarea>" if self.path == "/writing" else
                             "<title>文章</title><article>第一句，<b>第二</b>句是结尾。</article>")
                 data = body.encode("utf-8")
                 self.send_response(200)
@@ -154,7 +190,7 @@ class TabFocusTest(unittest.TestCase):
             extension = folder / "extension"
             extension.mkdir()
             source = ROOT / "chrome-control/extension"
-            for name in ("commands.mjs", "sites.mjs", "targets.mjs", "page.mjs", "screenshot.mjs", "worker.mjs"):
+            for name in ("commands.mjs", "sites.mjs", "targets.mjs", "page.mjs", "screenshot.mjs", "worker.mjs", "session.mjs"):
                 shutil.copyfile(source / name, extension / name)
             base = "http://127.0.0.1:" + str(server.server_port)
             shipped = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
@@ -181,18 +217,23 @@ class TabFocusTest(unittest.TestCase):
                     finally:
                         for gate in gates.values():
                             gate.set()
-                        browser.terminate()
-                        browser.wait(timeout=8)
+                        try:
+                            browser.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            browser.terminate()
+                            browser.wait(timeout=8)
             finally:
                 server.shutdown()
                 worker.join()
             self.assertEqual(result, {"allSites": True, "stayed": True, "switches": [], "read": "第一句，第二句是结尾。", "wait": True,
+                                     "power": True, "tempClosed": True, "kept": True,
                                      "selection": "第二句", "reused": True, "shot": "SCREENSHOT_TAB_NOT_VISIBLE",
                                      "samePendingTab": True, "placeholder": "CONTENT_NOT_READY", "loading": "loading",
                                      "firstEdition": True, "nextEdition": True,
                                      "fileRead":"本地正文","fileReused":True,"fileRoute":"page",
                                      "readerLocated":True,"blankRoute":"browser-ui",
-                                     "writerVisibility": "visible", "readerVisibility": "hidden"})
+                                     "writerVisibility": "visible", "readerVisibility": "hidden",
+                                     "minimizedVisibility": "hidden", "hiddenRead": True, "stillSelected": True})
 
 
 if __name__ == "__main__":

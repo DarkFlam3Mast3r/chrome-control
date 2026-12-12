@@ -1,10 +1,13 @@
-import { dispatch, forgetOtherOrigin, pendingKey, taskKey } from "./commands.mjs";
+import { forgetOtherOrigin, pendingKey, taskKey } from "./commands.mjs";
+import { createSession } from "./session.mjs";
+import { releaseTemporaryTab, trackTabChange } from "./targets.mjs";
 import { accessSettings, hostPattern, sharedSites, siteKey } from "./sites.mjs";
 
 let port;
 let ready = false;
 let detail = "";
 let connecting;
+const session = createSession(chrome);
 
 function state() {
   return { ready, detail };
@@ -33,7 +36,7 @@ function connect() {
       if (!ready || typeof message.id !== "string" || !message.command) return;
       let reply;
       try {
-        reply = { ok: true, data: await dispatch(chrome, message.command) };
+        reply = { ok: true, data: await session.run(message.command) };
       } catch (error) {
         reply = { ok: false, error: error.message };
         if (error.detail) reply.detail = error.detail;
@@ -44,6 +47,7 @@ function connect() {
       }
     });
     current.onDisconnect.addListener(() => {
+      session.disconnect();
       const reason = chrome.runtime.lastError?.message;
       const wasReady = ready;
       ready = false;
@@ -68,10 +72,18 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
   return connect();
 });
 chrome.runtime.onStartup.addListener(connect);
-const forgetTask = id => chrome.storage.session.remove([taskKey(id), pendingKey(id)]);
+chrome.runtime.onSuspend?.addListener(session.disconnect);
+function forgetTask(id) {
+  releaseTemporaryTab(id);
+  return chrome.storage.session.remove([taskKey(id), pendingKey(id)]);
+}
 chrome.tabs.onRemoved.addListener(forgetTask);
 chrome.tabs.onActivated.addListener(({ tabId }) => forgetTask(tabId));
+chrome.tabs.onMoved.addListener(releaseTemporaryTab);
+chrome.tabs.onDetached.addListener(forgetTask);
+chrome.tabs.onReplaced.addListener((addedId, removedId) => forgetTask(removedId));
 chrome.tabs.onUpdated.addListener(async (id, info) => {
+  trackTabChange(id, info);
   if (info.url || info.status === "complete") await chrome.storage.session.remove(pendingKey(id));
   if (info.url) return forgetOtherOrigin(chrome, id, info.url);
 });

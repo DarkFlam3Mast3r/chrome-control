@@ -1,6 +1,6 @@
 ---
 name: chrome-control
-description: Use when a Windows user wants to control signed-in Chrome, quietly read webpages or open local HTML, locate a PDF, reader or browser settings tab, or set up the bundled extension.
+description: Use on Windows to control signed-in Chrome, read links in the background or with the display off, locate or close tabs, operate open local HTML, find PDF or settings tabs, or install the bundled extension.
 ---
 
 # 使用现有 Chrome
@@ -19,11 +19,21 @@ description: Use when a Windows user wants to control signed-in Chrome, quietly 
 
 ## 读取链接
 
-用户给出网址要读正文时，运行本技能的 `scripts/read-url.ps1 '完整网址'`。它复用匹配的任务标签，等正文可读后，从同一份快照读完各段。已知目标原文时可加 `-WaitText '原文片段'`，例如需要等阅读器切换到指定章节时。成功后从 `data.text` 取正文，用 `data.url`、`data.title` 核对实际页面。继续操作用 `data.tabId`。
+只读链接或提取正文时，运行 `scripts/read-url.ps1 '完整网址'`。它优先复用可读标签，从同一份快照读完各段，结束时清理这次新建的临时页。用 `data.url`、`data.title` 核对来源，从 `data.text` 取正文。顶部的 `cleanup.closed` 为 true 表示该标签已关闭，`data.tabId` 仅供记录。
+
+- 用户要保留页面、选中原句给他看，或接着点击、填写时，读取前加 `-KeepOpen`，再用 `data.tabId` 继续。需要做完多步操作再关闭时，使用下方的临时标签流程。
+- 新开的临时页默认等正文连续 750 毫秒无变化再读。分批加载可能有更长间隔，已知末段时加 `-WaitText '末段原文'` 直接等这段出现。慢网页可加 `-TimeoutMs 30000`，最长 120000 毫秒。这个参数只设等待上限，期间复用同一标签。
+- `cleanup.reason` 表示保留原因或清理错误。即使关闭失败，也可使用已读到的正文。只有 `cleanup.closed` 为 true 才报告已自动关闭。
 
 如果沙箱明确报 `REGISTRY_ACCESS_DENIED`、`Requested registry access is not allowed`、`BRIDGE_ACCESS_DENIED` 或脚本访问被拒，可通过 Codex 的命令审批重试这次阅读。`BRIDGE_BUSY` 表示别的命令正在执行，等它结束后再试只读操作。`BRIDGE_OFFLINE` 时检查 Chrome 扩展的连接状态。
 
-在 Codex 的 `exec_command` 中，可为 `powershell.exe -NoProfile -File '阅读脚本的实际绝对路径' '用户给的网址'` 设置 `sandbox_permissions: "require_escalated"`。其他助手使用自身的本机命令工具和授权机制，例如 DeepSeek Harness 在 Windows 上的 `pwsh`。审批理由写明目标网址和用途，一次调用覆盖后台打开、等待和分页。若已返回 `tabId`，在原标签继续。[连接诊断](references/setup.md#连接诊断)
+在 Codex 的 `exec_command` 中，可为 `powershell.exe -NoProfile -File '阅读脚本的实际绝对路径' '用户给的网址'` 设置 `sandbox_permissions: "require_escalated"`。其他助手使用自身的本机命令工具和授权机制，例如 DeepSeek Harness 在 Windows 上的 `pwsh`。审批理由写明目标网址和用途，一次调用覆盖后台打开、等待、分页和清理。[连接诊断](references/setup.md#连接诊断)
+
+## 息屏与长任务
+
+息屏或窗口最小化时优先用扩展读取、等待和查找控件。每条网页操作会临时请求系统保持运行，屏幕可正常关闭。截图依赖当前窗口可见区域，桌面点击需要可用的桌面。遇到冻结或内存回收时，读链接可另用临时页，涉及原页状态时先核实原标签。电脑进入睡眠或休眠后要等系统恢复。
+
+用户要求跨多步操作持续防止自动睡眠时，用 `chrome.ps1 awake 15` 指定分钟数（1–120）。先查 `status` 的 `data.power.until`，已有定时请求时尊重其期限。由本任务开启的定时请求在结束时用 `chrome.ps1 awake off` 释放，超时或连接断开也会释放。无需更改 Windows 电源计划。
 
 ## 定位已有标签
 
@@ -31,9 +41,14 @@ description: Use when a Windows user wants to control signed-in Chrome, quietly 
 
 标签定位随扩展安装生效。已打开的本地 HTML 可用 `read-url.ps1 'file:///…'`，也可按标签 ID 读、点、填。仅在收到 `FILE_ACCESS_REQUIRED` 时，引导用户在此扩展详情里开启「允许访问文件网址」，再重试原标签。遇到 `PDF_VIEWER_REQUIRED`、`BROWSER_UI_REQUIRED` 或 `browser-ui`，按目标能力使用已连接的 DevTools 或前台界面。每个任务复用同一连接，并分别使用扩展和 DevTools 各自返回的页面 ID。具体流程见[特殊标签与远程调试](references/tab-types.md)。
 
-全站模式允许操作当前普通网页，也允许在技能为指定链接新建的后台标签上等待、读正文、选句和列控件。用户选中过该后台标签或它跳转到其他来源后，重新按当前网页及网站授权定位。单独授权的网站可在后台操作。遇到 `TAB_NOT_CURRENT` 时保留用户的前台位置。
+全站模式允许操作当前普通网页，也允许在技能为指定链接新建的后台标签上等待、读正文、选句、滚动和列控件。用户选中过该后台标签或它跳转到其他来源后，重新按当前网页及网站授权定位。单独授权的网站可在后台操作。遇到 `TAB_NOT_CURRENT` 时保留用户的前台位置。
 
 跨 shell 调用保留标签 ID、分页位置和控件引用的实际值。明确需要切到已有标签时，`& $cc focus-tab TAB '刚核对的网址或标题'` 会再次核对目标。用户要求静默时保留当前窗口和标签。
+
+## 关闭标签
+
+- **多步任务**用 `& $cc open '网址' --temporary`，记下 `data.tabId`。仅在 `reused` 为 false 且返回 `closeToken` 时，在任务结束或失败的清理步骤执行 `& $cc close TAB --token TOKEN`。复用的页面保留。用户接管、固定、移走或导航后，尊重清理回执，禁止改用网址强关。
+- **用户明确点名关闭已有标签**时，先用 `locate` 核对之前指定的 ID。同名标签先限定 `windowId`，再按窗口内从 0 开始的 `index` 区分。仅在目标唯一时，传该标签的 ID 和完整实际网址给 `& $cc close TAB '完整网址'`。用 `data.closed` 核实。关闭回执丢失时先重新定位，避免重复执行。
 
 ## 阅读和操作
 

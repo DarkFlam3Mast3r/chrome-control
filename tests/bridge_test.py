@@ -87,6 +87,16 @@ class BridgeTest(unittest.TestCase):
                                              {"action": "fill", "tabId": 37, "ref": "abc.2", "value": "中文 空格"}),
                                             (["click", "37", "abc.1"], {"action": "click", "tabId": 37, "ref": "abc.1"}),
                                             (["open", "https://example.test/"], {"action": "open-background", "url": "https://example.test/"}),
+                                            (["open", "https://example.test/", "--temporary"],
+                                             {"action": "open-temporary", "url": "https://example.test/"}),
+                                            (["close", "37", "--token", "owner"],
+                                             {"action": "close", "tabId": 37, "closeToken": "owner"}),
+                                            (["close", "37", "https://example.test/"],
+                                             {"action": "close", "tabId": 37, "url": "https://example.test/"}),
+                                            (["awake", "15"], {"action": "awake", "minutes": 15}),
+                                            (["awake", "off"], {"action": "awake", "minutes": 0}),
+                                            (["read-start", "37", "就绪", "--timeout-ms", "5500"],
+                                             {"action": "read-start", "tabId": 37, "value": "就绪", "timeoutMs": 5500}),
                                             (["open", "https://example.test/", "--focus"], {"action": "open", "url": "https://example.test/", "focus": True}),
                                             (["wait", "37", "text", "就绪", "3500"], {"action": "wait", "tabId": 37, "condition": "text", "value": "就绪", "timeoutMs": 3500}),
                                             (["select-text", "37", "一段话", "2"], {"action": "select-text", "tabId": 37, "value": "一段话", "occurrence": 2})]:
@@ -158,9 +168,12 @@ class BridgeTest(unittest.TestCase):
             offline = subprocess.run([exe, "status"], capture_output=True, timeout=8)
             self.assertNotEqual(offline.returncode, 0)
             self.assertEqual(json.loads(offline.stdout)["error"], "BRIDGE_OFFLINE")
-            invalid = subprocess.run([exe, "fill", "7"], capture_output=True, timeout=5)
-            self.assertNotEqual(invalid.returncode, 0)
-            self.assertIn(b"USAGE", invalid.stdout)
+            for args in (["fill", "7"], ["close", "7"], ["close", "7", "--token"], ["close", "7", "title"],
+                         ["open", "https://example.test/", "--temporary", "--focus"], ["awake", "121"],
+                         ["awake", "0"], ["read-start", "7", "--timeout-ms", "10001"]):
+                invalid = subprocess.run([exe, *args], capture_output=True, timeout=5)
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn(b"USAGE", invalid.stdout)
 
 
 if __name__ == "__main__":

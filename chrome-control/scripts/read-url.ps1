@@ -1,15 +1,40 @@
 # One background navigation and the reads for that document. The caller handles sandbox approval.
 $ErrorActionPreference = 'Stop'
 $chromeScript = Join-Path $PSScriptRoot 'chrome.ps1'
-if ($args.Count -ne 1 -and ($args.Count -ne 3 -or $args[1] -ine '-WaitText' -or
-    [string]::IsNullOrWhiteSpace($args[2]) -or $args[2].Length -gt 16000)) {
-    Write-Output '{"ok":false,"error":"USAGE","detail":"read-url.ps1 URL [-WaitText TEXT]"}'
+function Write-ReaderUsage {
+    Write-Output '{"ok":false,"error":"USAGE","detail":"read-url.ps1 URL [-WaitText TEXT] [-TimeoutMs 1..120000] [-KeepOpen]"}'
     exit 2
 }
+if ($args.Count -lt 1) { Write-ReaderUsage }
+$url = $args[0]
+$keepOpen = $false
+$waitText = $null
+$timeoutMs = 0
+for ($i = 1; $i -lt $args.Count; $i++) {
+    switch ($args[$i]) {
+        '-KeepOpen' {
+            if ($keepOpen) { Write-ReaderUsage }
+            $keepOpen = $true
+        }
+        '-WaitText' {
+            $i++
+            if ($null -ne $waitText -or $i -ge $args.Count -or
+                [string]::IsNullOrWhiteSpace($args[$i]) -or $args[$i].Length -gt 16000) { Write-ReaderUsage }
+            $waitText = $args[$i]
+        }
+        '-TimeoutMs' {
+            $i++
+            if ($timeoutMs -ne 0 -or $i -ge $args.Count -or $args[$i] -notmatch '^[0-9]{1,6}$') { Write-ReaderUsage }
+            $timeoutMs = [int]$args[$i]
+            if ($timeoutMs -lt 1 -or $timeoutMs -gt 120000) { Write-ReaderUsage }
+        }
+        default { Write-ReaderUsage }
+    }
+}
 $address = $null
-if (-not [Uri]::TryCreate($args[0], [UriKind]::Absolute, [ref]$address) -or $address.UserInfo -or
+if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$address) -or $address.UserInfo -or
     $address.Scheme -notin @('http', 'https', 'file', 'chrome', 'chrome-extension', 'chrome-untrusted', 'about', 'blob', 'devtools', 'view-source') -or
-    ($address.Scheme -eq 'file' -and $args[0] -notmatch '^file://') -or
+    ($address.Scheme -eq 'file' -and $url -notmatch '^file://') -or
     ($address.Scheme -in @('http', 'https') -and -not $address.Host)) {
     Write-Output '{"ok":false,"error":"WEB_URL_REQUIRED"}'
     exit 2
@@ -30,18 +55,50 @@ function Invoke-ChromeStep {
     return $reply.data
 }
 
+function Wait-ReaderContent {
+    $readArgs = @('read-start', $chromeTabId)
+    if ($null -ne $waitText) { $readArgs += $waitText }
+    if (-not $timeoutMs) { return Invoke-ChromeStep @readArgs }
+
+    # Each native request has a 15 s deadline. Repeat only read-only waits,
+    # always on the same tab and within the caller's total wait budget.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $remaining = $timeoutMs
+    do {
+        $step = $readArgs + @('--timeout-ms', [Math]::Min(10000, [int]$remaining))
+        try { return Invoke-ChromeStep @step }
+        catch {
+            $remaining = $timeoutMs - $clock.ElapsedMilliseconds
+            if ($remaining -le 0 -or $_.Exception.Message -notin @(
+                'WAIT_TIMEOUT','NO_PAGE_TEXT','CONTENT_NOT_READY','EXPECTED_TEXT_MISSING'
+            )) { throw }
+        }
+    } while ($remaining -gt 0)
+}
+
 $stage = 'open'
+$opened = $null
 $chromeTabId = $null
+$legacy = $false
+$temporary = -not $keepOpen -and $address.Scheme -in @('http', 'https')
 try {
-    $opened = Invoke-ChromeStep open $args[0]
+    if ($temporary) {
+        try { $opened = Invoke-ChromeStep open $url --temporary }
+        catch {
+            # Old hosts reject the flag before sending it. Old workers reject
+            # the distinct action before creating a tab. Never replay uncertain opens.
+            if ($_.Exception.Message -notin @('USAGE', 'EXTENSION_RELOAD_REQUIRED')) { throw }
+            $legacy = $true
+            $opened = Invoke-ChromeStep open $url
+        }
+    } else { $opened = Invoke-ChromeStep open $url }
     $chromeTabId = $opened.tabId
     if ($opened.route -eq 'browser-ui') { throw 'BROWSER_UI_REQUIRED' }
     if (-not $opened.siteShared) { throw 'SITE_NOT_SHARED' }
     if ($null -eq $chromeTabId) { throw 'INVALID_TAB' }
 
     $stage = 'wait'
-    $first = if ($args.Count -eq 3) { Invoke-ChromeStep read-start $chromeTabId $args[2] }
-             else { Invoke-ChromeStep read-start $chromeTabId }
+    $first = Wait-ReaderContent
     if (-not $first.matched -or -not $first.documentId -or -not $first.url) { throw 'NO_PAGE_RESULT' }
 
     $stage = 'read'
@@ -70,13 +127,32 @@ try {
     $first.PSObject.Properties.Remove('matched')
     $first.PSObject.Properties.Remove('snapshotId')
     Add-Member -InputObject $first -NotePropertyName tabId -NotePropertyValue $chromeTabId
-    ConvertTo-Json -Compress -Depth 4 -InputObject @{ ok = $true; data = $first }
+    $response = [ordered]@{ ok = $true; data = $first }
 } catch {
-    $failure = [ordered]@{ ok = $false; error = $_.Exception.Message; stage = $stage }
-    if ($null -ne $chromeTabId) { $failure.tabId = $chromeTabId }
-    if ($_.Exception.Data['detail']) { $failure.detail = $_.Exception.Data['detail'] }
-    if ($_.Exception.Data['guide']) { $failure.guide = $_.Exception.Data['guide'] }
-    ConvertTo-Json -Compress -Depth 5 -InputObject $failure
-    exit 1
+    $response = [ordered]@{ ok = $false; error = $_.Exception.Message; stage = $stage }
+    if ($null -ne $chromeTabId) { $response.tabId = $chromeTabId }
+    if ($_.Exception.Data['detail']) { $response.detail = $_.Exception.Data['detail'] }
+    if ($_.Exception.Data['guide']) { $response.guide = $_.Exception.Data['guide'] }
+} finally {
+    if ($null -ne $chromeTabId) {
+        if ($keepOpen) { $response.cleanup = @{ closed = $false; reason = 'KEEP_OPEN' } }
+        elseif ($opened.reused -eq $true -or -not $temporary) {
+            $response.cleanup = @{ closed = $false; reason = 'REUSED_TAB' }
+        } elseif ($legacy -or $opened.reused -ne $false -or -not $opened.closeToken) {
+            $response.cleanup = @{ closed = $false; reason = 'NO_CLOSE_TOKEN' }
+        } elseif ($response.error -eq 'PDF_VIEWER_REQUIRED') {
+            $response.cleanup = @{ closed = $false; reason = 'PDF_VIEWER_REQUIRED'; closeToken = $opened.closeToken }
+        } else {
+            try { $response.cleanup = Invoke-ChromeStep close $chromeTabId --token $opened.closeToken }
+            catch {
+                # A cleanup failure must not discard the article or mask the original failure.
+                $reason = $_.Exception.Message
+                $closed = if ($reason -in @('TAB_NOT_OWNED', 'TAB_PROTECTED', 'TARGET_CHANGED')) { $false } else { $null }
+                $response.cleanup = @{ closed = $closed; reason = $reason }
+            }
+        }
+    }
 }
+ConvertTo-Json -Compress -Depth 5 -InputObject $response
+if (-not $response.ok) { exit 1 }
 exit 0

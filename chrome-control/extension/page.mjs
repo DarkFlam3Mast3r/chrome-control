@@ -1,7 +1,7 @@
 // Chrome serializes this function into the extension's isolated world.
-export function runOnPage(command, expectedUrl, currentOnly = false) {
+export function runOnPage(command, expectedUrl, requireVisible = false) {
   if (window !== window.top || location.href !== expectedUrl) return { error: "PAGE_CHANGED" };
-  if (currentOnly && document.visibilityState !== "visible") return { error: "TAB_NOT_CURRENT" };
+  if (requireVisible && document.visibilityState !== "visible") return { error: "TAB_NOT_CURRENT" };
   if (document.contentType === "application/pdf" ||
       document.querySelector("body > embed[type='application/pdf']:only-child")) return { error: "PDF_VIEWER_REQUIRED" };
 
@@ -88,6 +88,20 @@ export function runOnPage(command, expectedUrl, currentOnly = false) {
       if (starting) {
         const reason = notReadyReason(root, text);
         if (reason) return { matched: false, reason, url: expectedUrl };
+        if (command.settleMs) {
+          // Compare the full text before allocating a paginated snapshot. A
+          // changing timestamp or live feed must not block the reader forever.
+          const prior = globalThis.__codexChromeCandidate;
+          if (!prior || prior.url !== expectedUrl || prior.source !== source || prior.text !== text) {
+            clearTimeout(prior?.timer);
+            const timer = setTimeout(() => { delete globalThis.__codexChromeCandidate; }, 12000);
+            globalThis.__codexChromeCandidate = { url: expectedUrl, source, text, since: now, timer };
+            return { matched: false, reason: "CONTENT_NOT_READY", url: expectedUrl };
+          }
+          if (now - prior.since < command.settleMs) return { matched: false, reason: "CONTENT_NOT_READY", url: expectedUrl };
+          clearTimeout(prior.timer);
+          delete globalThis.__codexChromeCandidate;
+        }
       }
       saved = { title: document.title, url: expectedUrl, source, text };
     }

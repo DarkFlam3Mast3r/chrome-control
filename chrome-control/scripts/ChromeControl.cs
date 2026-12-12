@@ -167,7 +167,8 @@ internal static class ChromeControl
         }
     }
 
-    private const string Usage = "status | tabs | locate [TITLE_OR_URL] | focus-tab TAB TITLE_OR_URL | open URL [--focus] | read-start TAB [TEXT] | read TAB [OFFSET [DOCUMENT [SNAPSHOT]]] | " +
+    private const string Usage = "status | awake MINUTES|off | tabs | locate [TITLE_OR_URL] | focus-tab TAB TITLE_OR_URL | " +
+        "open URL [--focus|--temporary] | close TAB URL | close TAB --token TOKEN | read-start TAB [TEXT] [--timeout-ms MS] | read TAB [OFFSET [DOCUMENT [SNAPSHOT]]] | " +
         "controls TAB [OFFSET] | click TAB REF | fill TAB REF TEXT | check TAB REF TEXT | select TAB REF OPTION | scroll TAB up|down | " +
         "select-text TAB TEXT [OCCURRENCE] | wait TAB ready [MS] | wait TAB text|gone TEXT [MS] | " +
         "screenshot TAB OUTPUT.png | diff BEFORE.png AFTER.png [OUTPUT.png]";
@@ -197,15 +198,37 @@ internal static class ChromeControl
             case "status": case "tabs":
                 if (args.Length != 1) throw new ArgumentException(Usage);
                 return command;
+            case "awake":
+                if (args.Length != 2) throw new ArgumentException(Usage);
+                int minutes = args[1] == "off" ? 0 : Number(args[1]);
+                if (minutes > 120 || (minutes == 0 && args[1] != "off")) throw new ArgumentException(Usage);
+                command["minutes"] = minutes;
+                return command;
             case "open":
-                if (args.Length != 2 && !(args.Length == 3 && args[2] == "--focus")) throw new ArgumentException(Usage);
+                if (args.Length < 2 || args.Length > 3) throw new ArgumentException(Usage);
                 command["url"] = args[1];
                 if (args.Length == 2) command["action"] = "open-background";
-                else command["focus"] = true;
+                else if (args[2] == "--focus") command["focus"] = true;
+                else if (args[2] == "--temporary") command["action"] = "open-temporary";
+                else throw new ArgumentException(Usage);
                 return command;
+            case "close":
+                if (args.Length == 4 && args[2] == "--token" && !String.IsNullOrWhiteSpace(args[3]))
+                    command["closeToken"] = args[3];
+                else if (args.Length == 3 && args[2].IndexOf(':') > 0)
+                    command["url"] = args[2];
+                else throw new ArgumentException(Usage);
+                break;
             case "read-start":
-                if (args.Length < 2 || args.Length > 3) throw new ArgumentException(Usage);
-                if (args.Length == 3) command["value"] = args[2];
+                if (args.Length < 2 || args.Length > 5) throw new ArgumentException(Usage);
+                if (args.Length >= 4)
+                {
+                    if (args[args.Length - 2] != "--timeout-ms") throw new ArgumentException(Usage);
+                    int timeout = Number(args[args.Length - 1]);
+                    if (timeout > 10000) throw new ArgumentException(Usage);
+                    command["timeoutMs"] = timeout;
+                }
+                if (args.Length == 3 || args.Length == 5) command["value"] = args[2];
                 break;
             case "read": case "controls":
                 if (args.Length < 2 || args.Length > (action == "read" ? 5 : 3)) throw new ArgumentException(Usage);
@@ -267,12 +290,12 @@ internal static class ChromeControl
                                         error.HResult == unchecked((int)0x800700E7));
     }
 
-    private static void Connect(NamedPipeClientStream pipe, string action)
+    private static void Connect(NamedPipeClientStream pipe, bool canQueue)
     {
         try { pipe.Connect(3500); return; }
         catch (Exception error)
         {
-            if (!IsPipeWaitTimeout(error) || !QueuedReads.Contains(action) || PipeTimeoutCode() != "BRIDGE_BUSY") throw;
+            if (!canQueue || !IsPipeWaitTimeout(error) || PipeTimeoutCode() != "BRIDGE_BUSY") throw;
         }
         // Wait for the current command to finish. No command has been sent yet.
         pipe.Connect(8500);
@@ -306,7 +329,8 @@ internal static class ChromeControl
             bool connected = false;
             try
             {
-                Connect(pipe, args[0]);
+                // Cleanup revalidates ownership in Chrome, even after waiting behind another reader.
+                Connect(pipe, QueuedReads.Contains(args[0]) || command.ContainsKey("closeToken"));
                 connected = true;
                 WriteFrame(pipe, Json(command));
                 string reply = ReadFrame(pipe, 21000, ReplyLimit);
@@ -323,8 +347,9 @@ internal static class ChromeControl
                     }
                     catch (Exception error) { return ImageError(error); }
                 }
-                if (!ok && Object.Equals(response["error"], "UNKNOWN_ACTION") &&
-                    (args[0] == "open" || args[0] == "locate" || args[0] == "focus-tab" || args[0] == "read-start" || args[0] == "wait" || args[0] == "select-text" || args[0] == "screenshot"))
+                // The local parser already accepted the command, so an unknown
+                // action here means the worker is running an older version.
+                if (!ok && Object.Equals(response["error"], "UNKNOWN_ACTION"))
                     reply = Json(new { ok = false, error = "EXTENSION_RELOAD_REQUIRED" });
                 Console.WriteLine(reply);
                 return ok ? 0 : 1;

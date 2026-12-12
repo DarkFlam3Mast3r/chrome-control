@@ -1,6 +1,6 @@
 # Chrome Control
 
-让本地 Agent 在 Windows 上操作已登录的 Chrome。它可以按标题或网址查找标签页，在后台打开你给的链接并读完正文。
+让本地 Agent 在 Windows 上操作已登录的 Chrome。它可以按标题或网址查找标签页、在后台读取链接、读完自动关闭临时标签页。显示器熄屏时也能继续读取。
 
 在你允许的网页上，Agent 可以等待文字出现或消失、选中原句、逐屏滚动、点击按钮、填写表单、选择下拉选项和核对表单值。它还能截取当前标签页的可见区域，比较两张同尺寸截图并标出变化。普通读写使用随包扩展和本机程序，Chrome 远程调试和 9222 端口可以关闭。
 
@@ -42,6 +42,24 @@
 第一条应返回 `connected: true` 和扩展版本。第二条返回的 `data.text` 是正文，`data.url` 是实际网址。在 Codex 里也可以直接说「用 $chrome-control 后台读这个链接，告诉我最后一段讲了什么」。
 
 在 DSH 中可以说「使用 chrome-control 技能，检查 Chrome 连接，然后后台读这个链接」。每次 PowerShell 调用可用技能目录的绝对路径。同一台机器已注册且使用同一 Chrome 配置时，多个助手可以复用这套安装。
+
+## 临时标签与息屏使用
+
+在技能目录运行以下命令，或直接告诉 Agent「读完关掉临时页」「读完留着，我还要看」。
+
+```powershell
+# 默认清理为这次阅读新开的标签。慢网页最多等 30 秒。
+.\scripts\read-url.ps1 'https://example.com/' -TimeoutMs 30000
+
+# 要继续操作原页时保留标签。
+.\scripts\read-url.ps1 'https://example.com/' -KeepOpen
+```
+
+新开的临时页默认等正文连续 750 毫秒无变化再读。正文分批加载时，可加 `-WaitText '末段原文'` 等待指定段落出现。
+
+已有标签会保留。阅读中选中、固定、拖动或跳转到新网址的页面也会保留。回执中的 `cleanup.closed` 和 `cleanup.reason` 说明实际清理结果。多步任务可用 `open URL --temporary` 与返回的关闭令牌，手动关闭指定标签则用标签 ID 和完整网址。[关闭标签](chrome-control/SKILL.md#关闭标签)
+
+扩展在网页操作期间请求系统保持运行，屏幕可正常熄灭。多步任务需要连续运行时，`.\scripts\chrome.ps1 awake 15` 可临时防止系统因空闲睡眠 15 分钟，`awake off` 提前结束。用 `status` 查看 `data.power`。手动睡眠、休眠或合盖导致系统挂起时，任务会暂停。[Chrome 电源管理接口](https://developer.chrome.com/docs/extensions/reference/api/power)
 
 ## 本地文件、PDF 和内置页面
 

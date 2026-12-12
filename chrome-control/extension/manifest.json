@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "minimum_chrome_version": "109",
   "name": "Chrome 网页控制",
-  "version": "1.4.1",
-  "description": "让本地 Agent 按标题或网址查找 Chrome 标签页，在后台打开你允许的网页并读完正文。支持等待文字出现或消失、选中原句、逐屏滚动、点击按钮、填写表单、选择下拉选项、核对表单值，还能截取页面可见区域并对比前后截图。",
+  "version": "1.5.0",
+  "description": "让本地 Agent 按标题或网址查找 Chrome 标签页，息屏时也能在后台阅读获准访问的网页，读完自动关闭临时标签页。支持等待文字出现或消失、选中原句、逐屏滚动、点击按钮、填写表单、选择下拉选项、核对表单值，截取页面可见区域并对比前后截图。",
   "icons": {
     "16": "icons/tab-pointer-16.png",
     "32": "icons/tab-pointer-32.png",
@@ -11,7 +11,7 @@
     "128": "icons/tab-pointer-128.png"
   },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA37Av0R9BDoitjD3zhARnrdwFm5yKimOlqNdqvdUgWYeRLy4BwC5UOXVaAsLDexP64kUiKKfyfvzDaMDWq5v4qKO9XV03Cr6inGLxWy/ietVMR4CnAc8yt7BWDK1K7ADXEzXawy4euHimdsG7K/SLRE9jDnTOn2VJvYra2rlXvYpf9q7Xm9b0JUAmAWDxv9pSK23FcpuXJ1KdU2JPCGkhkoiGloV84FL2kPQE1VwwHzJ0WO55d2z/f5GdSOkKz62E9HBQ32w52qYApw0WRS+k1VeCB7AUF6V1w+rxE7tTYMPeXsqH45PToMVI/ANhc3j3LvkV086U6FEDhche3UoFsQIDAQAB",
-  "permissions": ["activeTab", "nativeMessaging", "scripting", "storage", "tabs"],
+  "permissions": ["activeTab", "nativeMessaging", "power", "scripting", "storage", "tabs"],
   "host_permissions": ["https://*/*", "http://*/*", "file:///*"],
   "incognito": "not_allowed",
   "action": {
