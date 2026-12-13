@@ -57,10 +57,10 @@ chrome.runtime.onInstalled.addListener(async () => {
     await fetch(base+"/release-text",{method:"POST"});
     const first = await reading;
     const loading = (await chrome.tabs.get(tabId)).status;
-    await fetch(base+"/release-image",{method:"POST"});
-    await onArticle("wait",{condition:"ready"});
     const button = (await onArticle("controls")).controls.find(c=>c.label==="换版");
     await onArticle("click",{ref:button.ref});
+    await fetch(base+"/release-image",{method:"POST"});
+    await onArticle("wait",{condition:"ready"});
     const tail = await onArticle("read",{offset:first.nextOffset,documentId:first.documentId,snapshotId:first.snapshotId});
     const latest = await onArticle("read-start",{value:"NEW"});
     const latestTail = await onArticle("read",{offset:latest.nextOffset,documentId:latest.documentId,snapshotId:latest.snapshotId});
@@ -83,8 +83,24 @@ chrome.runtime.onInstalled.addListener(async () => {
     const reread = await call({action:"read-start",tabId:existing.tabId});
     const writerVisibility = (await state(writing.id))[0].result;
     const readerVisibility = (await state(target.tabId))[0].result;
-    // Exercise the selected-tab permission, not an explicit per-site grant.
+    // Exercise all-sites mode without an explicit grant for the fixture origin.
     await chrome.storage.local.remove("site:"+base);
+    async function previewProject(id, name) {
+      const onForm = (action, opts={}) => call({action,tabId:id,...opts});
+      await onForm("wait",{condition:"ready"});
+      const {controls} = await onForm("controls");
+      const ref = label => controls.find(c=>c.label===label).ref;
+      const hidden = (await state(id))[0].result==="hidden";
+      const filled = await onForm("fill",{ref:ref("项目名称"),value:name});
+      const checked = await onForm("check",{ref:ref("项目名称"),value:name});
+      const selected = await onForm("select",{ref:ref("可见范围"),value:"私有"});
+      const clicked = await onForm("click",{ref:ref("预览项目")});
+      const result = await onForm("read");
+      return hidden && filled.matched && checked.matched && selected.matched && clicked.dispatched &&
+        result.text.includes("预览 " + name + " private") && !(await chrome.tabs.get(id)).active;
+    }
+    const project = await quiet("/project");
+    const backgroundForm = await previewProject(project.tabId,"新项目");
     await chrome.windows.update(writing.windowId,{state:"minimized"});
     for (let i=0;i<20 && (await state(writing.id))[0].result!=="hidden";i++) {
       await new Promise(r=>setTimeout(r,100));
@@ -92,6 +108,11 @@ chrome.runtime.onInstalled.addListener(async () => {
     const minimizedVisibility = (await state(writing.id))[0].result;
     const hiddenRead = await call({action:"read-start",tabId:writing.id,value:"草稿尚未发送"});
     const hiddenControls = await call({action:"controls",tabId:writing.id});
+    const external = await chrome.tabs.create({url:base+"/project?existing",active:false});
+    const original = await located(base+"/project?existing");
+    const existingForm = original.route==="page" && original.id===external.id &&
+      await previewProject(original.id,"已有项目");
+    const reopened = await quiet("/project?existing");
     const temporary = await call({action:"open-temporary",url:base+"/temporary"});
     const tempRead = await call({action:"read-start",tabId:temporary.tabId});
     const closed = await call({action:"close",tabId:temporary.tabId,closeToken:temporary.closeToken});
@@ -99,6 +120,7 @@ chrome.runtime.onInstalled.addListener(async () => {
     const timed = await call({action:"awake",minutes:1});
     const released = await call({action:"awake",minutes:0});
     result = {allSites,stayed:front.id===writing.id, switches, read:read.text, wait:wait.matched,
+      backgroundForm, existingForm, sameForm:reopened.reused && reopened.tabId===original.id,
       power:timed.holding && !released.holding,
       tempClosed:tempRead.text==="第一句，最后一句。" && closed.closed && !remaining,
       kept:existing.reused && existing.tabId===target.tabId && !existing.closeToken && reread.text===read.text,
@@ -138,6 +160,15 @@ class TabFocusTest(unittest.TestCase):
                 if self.path == "/slow":
                     gates["slow"].wait(12)
                     body = "<article>慢速打开</article>"
+                elif self.path in ("/project", "/project?existing"):
+                    body = """<title>新项目</title><form>
+                        <input aria-label="项目名称" id="project">
+                        <select aria-label="可见范围" id="scope"><option>公开</option><option value="private">私有</option></select>
+                        <button type="button">预览项目</button></form><p id="result"></p>
+                        <script>document.querySelector('button').onclick=()=>{
+                          document.getElementById('result').textContent='预览 '+document.getElementById('project').value+
+                            ' '+document.getElementById('scope').value;
+                        };</script>"""
                 elif self.path == "/async":
                     body = """<title>同一篇文章</title>
                         <button onclick="document.querySelector('article').textContent='B'.repeat(12000)+'NEW'">换版</button>
@@ -226,6 +257,7 @@ class TabFocusTest(unittest.TestCase):
                 server.shutdown()
                 worker.join()
             self.assertEqual(result, {"allSites": True, "stayed": True, "switches": [], "read": "第一句，第二句是结尾。", "wait": True,
+                                     "backgroundForm": True, "existingForm": True, "sameForm": True,
                                      "power": True, "tempClosed": True, "kept": True,
                                      "selection": "第二句", "reused": True, "shot": "SCREENSHOT_TAB_NOT_VISIBLE",
                                      "samePendingTab": True, "placeholder": "CONTENT_NOT_READY", "loading": "loading",

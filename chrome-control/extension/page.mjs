@@ -1,7 +1,7 @@
 // Chrome serializes this function into the extension's isolated world.
-export function runOnPage(command, expectedUrl, requireVisible = false) {
+export function runOnPage(command, expectedUrl, requireParsed = false) {
   if (window !== window.top || location.href !== expectedUrl) return { error: "PAGE_CHANGED" };
-  if (requireVisible && document.visibilityState !== "visible") return { error: "TAB_NOT_CURRENT" };
+  if (requireParsed && document.readyState === "loading") return { error: "PAGE_LOADING" };
   if (document.contentType === "application/pdf" ||
       document.querySelector("body > embed[type='application/pdf']:only-child")) return { error: "PDF_VIEWER_REQUIRED" };
 
@@ -202,7 +202,9 @@ export function runOnPage(command, expectedUrl, requireVisible = false) {
   if (action === "controls") {
     const items = [...document.querySelectorAll(controlSelector)].filter(eligible);
     const token = [...crypto.getRandomValues(new Uint32Array(4))].map(n => n.toString(16)).join("-");
-    const entries = new Map();
+    const previous = globalThis.__codexChromeControls;
+    const continuing = offset > 0 && previous?.url === location.href && previous.nextOffset === offset;
+    const entries = continuing ? previous.entries : new Map();
     const controls = items.slice(offset, offset + 45).map((el, i) => {
       const ref = token + "." + (offset + i);
       entries.set(ref, { el, identity: identity(el) });
@@ -212,13 +214,13 @@ export function runOnPage(command, expectedUrl, requireVisible = false) {
       if (el.tagName === "SELECT") {
         control.options = [...el.options].slice(0, 25).map(o => o.label.slice(0, 110));
         control.optionCount = el.options.length;
-        control.selected = el.selectedOptions[0]?.label.slice(0, 110) || "";
+        control.selected = el.options[el.selectedIndex]?.label.slice(0, 110) || "";
       }
       return control;
     });
-    globalThis.__codexChromeControls = { url: location.href, entries };
-    return { title: document.title, url: location.href, controls, total: items.length,
-      nextOffset: offset + controls.length < items.length ? offset + controls.length : null };
+    const nextOffset = offset + controls.length < items.length ? offset + controls.length : null;
+    globalThis.__codexChromeControls = { url: location.href, entries, nextOffset };
+    return { title: document.title, url: location.href, controls, total: items.length, nextOffset };
   }
 
   const snapshot = globalThis.__codexChromeControls;
@@ -248,14 +250,14 @@ export function runOnPage(command, expectedUrl, requireVisible = false) {
     el.selectedIndex = options[0].index;
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
-    return { matched: el.selectedOptions[0] === options[0] };
+    return { matched: el.isConnected && snapshot.url === location.href && el.options[el.selectedIndex] === options[0] };
   }
   if (action !== "fill" && action !== "check") return { error: "UNKNOWN_ACTION" };
   const isInput = el.tagName === "INPUT" && ["text", "search", "url", "email", "tel", "number"].includes(el.type);
   if (!isInput && el.tagName !== "TEXTAREA" && !el.isContentEditable) return { error: "EXPECTED_TEXT_FIELD" };
   if (action === "check") return { matched: (el.isContentEditable ? el.innerText : el.value) === value };
   el.focus();
-  if (!eligible(el) || identity(el) !== entry.identity) return { error: "STALE_REF" };
+  if (snapshot.url !== location.href || !eligible(el) || identity(el) !== entry.identity) return { error: "STALE_REF" };
   if (el.isContentEditable) el.innerText = value;
   else {
     const proto = isInput ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
@@ -263,5 +265,5 @@ export function runOnPage(command, expectedUrl, requireVisible = false) {
   }
   el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
   el.dispatchEvent(new Event("change", { bubbles: true }));
-  return { matched: el.isConnected && (el.isContentEditable ? el.innerText : el.value) === value };
+  return { matched: el.isConnected && snapshot.url === location.href && (el.isContentEditable ? el.innerText : el.value) === value };
 }

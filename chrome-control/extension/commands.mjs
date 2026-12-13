@@ -3,9 +3,9 @@ import { runOnPage } from "./page.mjs";
 import { captureViewport } from "./screenshot.mjs";
 import { closeTab, focusTab, isTemporaryTab, locateTabs, reserveTemporaryTab } from "./targets.mjs";
 
-const reads = new Set(["read", "read-start", "controls", "wait"]);
-const taskPageActions = new Set([...reads, "select-text", "scroll"]);
-const actions = new Set([...taskPageActions, "click", "fill", "check", "select", "screenshot"]);
+const reads = new Set(["read", "read-start", "controls", "wait", "check"]);
+const actions = new Set([...reads, "select-text", "scroll", "click", "fill", "select", "screenshot"]);
+// Task markers limit automatic discovery and distinguish duplicate URLs.
 export const taskKey = tabId => "task:" + tabId;
 export const pendingKey = tabId => "opening:" + tabId;
 const opening = new Map();
@@ -85,7 +85,7 @@ async function openTab(api, command) {
   finally { if (opening.get(url.href) === request) opening.delete(url.href); }
 }
 
-async function pendingTab(api, url, access) {
+async function pendingTab(api, url) {
   const records = await api.storage.session.get(null);
   for (const [key, href] of Object.entries(records)) {
     if (!key.startsWith("opening:") || href !== url.href) continue;
@@ -95,8 +95,7 @@ async function pendingTab(api, url, access) {
     try { tab = await api.tabs.get(id); }
     catch (error) { if (!/No tab with id/i.test(error.message)) throw error; }
     if (tab && !tab.incognito && tab.status === "loading" &&
-        (tab.pendingUrl ? tab.pendingUrl === href : !tab.url || tab.url === "about:blank" || tab.url === href) &&
-        (access !== "current-tab" || records[taskKey(id)] === url.origin)) return tab;
+        (tab.pendingUrl ? tab.pendingUrl === href : !tab.url || tab.url === "about:blank" || tab.url === href)) return tab;
     await api.storage.session.remove(key);
   }
 }
@@ -111,11 +110,12 @@ async function findOrCreateTab(api, url, focus, temporary = false) {
     const exact = sameHost.filter(t => !t.incognito && !t.pendingUrl && (focus || !isTemporaryTab(t.id)) &&
       (!temporary || (!t.frozen && !t.discarded)) && webUrl(t.url)?.href === url.href);
     const current = await currentTab(api);
-    let existing = exact.find(t => t.id === current?.id);
-    if (!existing && (focus || access === "site")) existing = exact[0];
-    if (!existing && exact.length) {
+    let existing = exact.length === 1 ? exact[0] : exact.find(t => t.id === current?.id);
+    if (!existing && exact.length > 1) {
       const tasks = await api.storage.session.get(null);
-      existing = exact.find(t => tasks[taskKey(t.id)] === url.origin);
+      const tracked = exact.filter(t => tasks[taskKey(t.id)] === url.origin);
+      if (tracked.length !== 1) throw new Error("AMBIGUOUS_TAB");
+      existing = tracked[0];
     }
     if (existing) {
       if (focus && existing.id !== current?.id) {
@@ -127,7 +127,7 @@ async function findOrCreateTab(api, url, focus, temporary = false) {
   }
   const create = { url: url.href, active: focus };
   if (!focus) {
-    const pending = await pendingTab(api, url, access);
+    const pending = await pendingTab(api, url);
     if (pending) return { tabId: pending.id, requestedUrl: url.href, siteShared, reused: true };
     // An explicit existing window also prevents Chrome from creating its first window in the foreground.
     const normal = { active: true, windowType: "normal" };
@@ -142,7 +142,7 @@ async function findOrCreateTab(api, url, focus, temporary = false) {
     if (temporary && !tab.active) result.closeToken = reserveTemporaryTab(tab, url.href);
     const records = {};
     if (tab.pendingUrl || tab.url !== url.href || tab.status === "loading") records[pendingKey(tab.id)] = url.href;
-    if (access === "current-tab") records[taskKey(tab.id)] = url.origin;
+    if (access === "all-sites") records[taskKey(tab.id)] = url.origin;
     if (Object.keys(records).length) {
       try { await api.storage.session.set(records); }
       catch (error) {
@@ -163,10 +163,9 @@ async function runOnce(api, command) {
   if (!tab) throw new Error("INVALID_TAB");
   const file = fileUrl(tab.url);
   const url = file || webUrl(tab.url);
-  const earlyRead = command.action === "read-start" || command.action === "read" ||
-    (command.action === "wait" && command.condition !== "ready");
-  if ((tab.pendingUrl && (tab.status === "loading" || tab.pendingUrl !== tab.url)) ||
-      (tab.status === "loading" && (!earlyRead || !url))) throw new Error("PAGE_LOADING");
+  const loading = tab.status === "loading";
+  const fullLoad = command.action === "screenshot" || (command.action === "wait" && command.condition === "ready");
+  if (tab.pendingUrl || (loading && (!url || fullLoad))) throw new Error("PAGE_LOADING");
   if (tab.incognito || (!file && !isOrdinaryPage(url))) throw new Error("SITE_NOT_SHARED");
   if (file) await requireFileAccess(api);
   const access = file ? "file" : await siteAccess(api, url, await accessSettings(api, [siteKey(url)]));
@@ -174,25 +173,18 @@ async function runOnce(api, command) {
   if (tab.discarded) throw new Error("TAB_DISCARDED");
   if (tab.frozen) throw new Error("TAB_FROZEN");
   if (command.action === "screenshot") return captureViewport(api, tab);
-  let currentOnly = access === "current-tab";
-  if (currentOnly && taskPageActions.has(command.action)) {
-    const key = taskKey(tab.id);
-    currentOnly = (await api.storage.session.get(key))[key] !== url.origin;
-  }
-  if (currentOnly && (await currentTab(api))?.id !== tab.id) throw new Error("TAB_NOT_CURRENT");
-  // A selected tab may be hidden with the window minimized or display off.
-  // For a read, check selection at both ends instead of requiring a visible desktop.
-  const verifySelection = currentOnly && (reads.has(command.action) || command.action === "check");
+  // A committed document can already have working controls while images load.
+  const requireParsed = loading && !["read", "read-start", "wait"].includes(command.action);
   const target = command.documentId ? { tabId: tab.id, documentIds: [command.documentId] } : { tabId: tab.id, frameIds: [0] };
   const [frame] = await api.scripting.executeScript({
-    target, world: "ISOLATED", injectImmediately: earlyRead, func: runOnPage, args: [command, url.href, currentOnly && !verifySelection]
+    target, world: "ISOLATED", injectImmediately: !fullLoad, func: runOnPage, args: [command, url.href, requireParsed]
   });
   if (!frame || frame.frameId !== 0 || !frame.result) throw new Error("NO_PAGE_RESULT");
   if (frame.result.error) throw new Error(frame.result.error);
-  if (verifySelection) {
-    const selected = await currentTab(api);
-    if (selected?.id !== tab.id) throw new Error("TAB_NOT_CURRENT");
-    if (selected.url !== tab.url || selected.pendingUrl) throw new Error("PAGE_CHANGED");
+  if (reads.has(command.action)) {
+    // Follow the requested tab even if the user selects a different one.
+    const after = await api.tabs.get(tab.id);
+    if (after?.url !== tab.url || after.pendingUrl) throw new Error("PAGE_CHANGED");
   }
   return { ...frame.result, documentId: frame.documentId };
 }

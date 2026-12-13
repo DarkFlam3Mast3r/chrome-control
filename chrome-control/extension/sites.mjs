@@ -52,7 +52,7 @@ export async function siteAccess(api, url, settings) {
   const choice = settings.records[siteKey(url)];
   if (choice === false || (choice !== true && !settings.allSites)) return "none";
   if (!await api.permissions.contains({ origins: [hostPattern(url)] })) return "none";
-  return choice === true ? "site" : "current-tab";
+  return choice === true ? "site" : "all-sites";
 }
 
 export function sharedSites(records) {

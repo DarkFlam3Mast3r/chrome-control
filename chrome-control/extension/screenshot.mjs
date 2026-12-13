@@ -3,15 +3,16 @@ import { accessSettings, fileAccess, fileUrl, siteAccess, siteKey, webUrl } from
 export async function captureViewport(api, tab) {
   let changed = false;
   const activation = info => { if (info.windowId === tab.windowId && info.tabId !== tab.id) changed = true; };
-  const focus = windowId => { if (windowId !== tab.windowId) changed = true; };
+  const detached = id => { if (id === tab.id) changed = true; };
   const navigation = (id, info) => { if (id === tab.id && (info.url || info.status === "loading")) changed = true; };
   async function stillSelected() {
-    const [current] = await api.tabs.query({ active: true, lastFocusedWindow: true });
-    return current?.id === tab.id && !current.incognito && current.url === tab.url &&
+    // captureVisibleTab uses the specified window even when another window has focus.
+    const current = await api.tabs.get(tab.id);
+    return current?.active && current.windowId === tab.windowId && !current.incognito && current.url === tab.url &&
       !current.pendingUrl && current.status !== "loading";
   }
   api.tabs.onActivated.addListener(activation);
-  api.windows.onFocusChanged.addListener(focus);
+  api.tabs.onDetached.addListener(detached);
   api.tabs.onUpdated.addListener(navigation);
   try {
     if (!await stillSelected()) throw new Error("SCREENSHOT_TAB_NOT_VISIBLE");
@@ -30,7 +31,7 @@ export async function captureViewport(api, tab) {
     return { url: tab.url, png };
   } finally {
     api.tabs.onActivated.removeListener(activation);
-    api.windows.onFocusChanged.removeListener(focus);
+    api.tabs.onDetached.removeListener(detached);
     api.tabs.onUpdated.removeListener(navigation);
   }
 }

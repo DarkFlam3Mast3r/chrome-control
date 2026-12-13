@@ -34,7 +34,7 @@ function page() {
   window.document.querySelector("#preview").onclick = () => {
     window.document.querySelector("#result").textContent = "已预览 " + input.value;
   };
-  return { run: (command, expectedUrl = url, currentOnly = false) => run(command, expectedUrl, currentOnly),
+  return { run: (command, expectedUrl = url, requireParsed = false) => run(command, expectedUrl, requireParsed),
     window, input, inputEvents: () => inputEvents };
 }
 
@@ -217,7 +217,7 @@ function mockChrome() {
   return { api, calls, grant, shared, tabs };
 }
 
-test("global access requires browser consent and works on newly selected ordinary sites", async () => {
+test("global access requires browser consent and keeps unrelated pages out of the default list", async () => {
   const { api, grant, shared, tabs } = mockChrome();
   shared.allSites = true;
   const visibleIds = async () => (await dispatch(api, { action: "tabs" })).tabs.map(t => t.id).sort();
@@ -228,12 +228,14 @@ test("global access requires browser consent and works on newly selected ordinar
   grant.add("http://*/*"); grant.add("https://*/*");
   assert.deepEqual(await visibleIds(), [7, 8]);
   api.scripting.executeScript = async ({ target, args }) => {
-    assert.equal(target.tabId, 8);
-    assert.equal(args[2], false);
-    return [{ frameId: 0, documentId: "d8", result: { text: "第二站" } }];
+    assert.equal(args[1], (await api.tabs.get(target.tabId)).url);
+    return [{ frameId: 0, documentId: "d" + target.tabId, result: { text: "第二站" } }];
   };
   assert.equal((await dispatch(api, { action: "read", tabId: 8 })).text, "第二站");
-  await assert.rejects(dispatch(api, { action: "read", tabId: 9 }), /TAB_NOT_CURRENT/);
+  const located = (await dispatch(api, { action: "locate", value: tabs[2].url })).tabs[0];
+  assert.equal(located.selected, false);
+  assert.equal(located.route, "page");
+  assert.equal((await dispatch(api, { action: "read", tabId: located.id })).documentId, "d9");
   shared["site:https://private.example.test"] = false;
   assert.deepEqual(await visibleIds(), [7]);
   await assert.rejects(dispatch(api, { action: "read", tabId: 8 }), /SITE_NOT_SHARED/);
@@ -257,32 +259,48 @@ test("background open, wait and read leave the user's tab selected and reuse the
   const { api, grant, shared, tabs, calls } = mockChrome();
   shared.allSites = true;
   grant.add("http://*/*"); grant.add("https://*/*");
-  const r = await dispatch(api, { action: "open", url: tabs[1].url });
+  const address = tabs[1].url + "new";
+  const r = await dispatch(api, { action: "open", url: address });
   assert.equal(r.tabId, 10);
   assert.equal(r.siteShared, true);
-  assert.deepEqual(calls, [{ url: tabs[1].url, windowId: 1, active: false }]);
+  assert.deepEqual(calls, [{ url: address, windowId: 1, active: false }]);
   let polls = 0;
-  api.scripting.executeScript = async ({ target, args: [command, expected, currentOnly] }) => {
+  api.scripting.executeScript = async ({ target, args: [command, expected] }) => {
     assert.equal(target.tabId, r.tabId);
-    assert.equal(expected, tabs[1].url);
-    assert.equal(currentOnly, false);
+    assert.equal(expected, address);
     return [{ frameId: 0, documentId: "d10", result: command.action === "wait" ?
       { matched: ++polls >= 2 } : { text: "已载入" } }];
   };
   assert.equal((await dispatch(api, { action: "wait", tabId: 10, condition: "text", value: "已载入", timeoutMs: 2000 })).matched, true);
   assert.equal((await dispatch(api, { action: "read", tabId: 10 })).text, "已载入");
   assert.equal((await dispatch(api, { action: "select-text", tabId: 10, value: "已载入" })).text, "已载入");
-  assert.equal((await dispatch(api, { action: "open", url: tabs[1].url })).tabId, 10);
+  assert.equal((await dispatch(api, { action: "open", url: address })).tabId, 10);
   assert.equal((await dispatch(api, { action: "open", url })).tabId, 7);
   assert.deepEqual((await dispatch(api, { action: "tabs" })).tabs.map(t => t.id).sort((a,b) => a-b), [7,10]);
-  await assert.rejects(dispatch(api, { action: "click", tabId: 10, ref: "x" }), /TAB_NOT_CURRENT/);
-  await assert.rejects(dispatch(api, { action: "read", tabId: 8 }), /TAB_NOT_CURRENT/);
   assert.equal(tabs.find(t => t.active).id, 7);
   assert.equal(calls.length, 1);
   shared["site:https://private.example.test"] = false;
   await assert.rejects(dispatch(api, { action: "read", tabId: 10 }), /SITE_NOT_SHARED/);
   tabs.find(t => t.id === 10).url = "https://other.example.test/";
-  await assert.rejects(dispatch(api, { action: "read", tabId: 10 }), /TAB_NOT_CURRENT/);
+  shared["site:https://other.example.test"] = false;
+  await assert.rejects(dispatch(api, { action: "click", tabId: 10, ref: "old" }), /SITE_NOT_SHARED/);
+});
+
+test("opening an existing background form reuses the unique target and never owns it", async () => {
+  const { api, grant, shared, tabs, calls } = mockChrome();
+  shared.allSites = true;
+  grant.add("http://*/*").add("https://*/*");
+  const address = tabs[1].url;
+  const open = action => dispatch(api, { action, url: address });
+  for (const action of ["open-background", "open-temporary"]) {
+    const result = await open(action);
+    assert.equal(result.tabId, 8);
+    assert.ok(result.reused);
+    assert.equal(result.closeToken, undefined);
+  }
+  tabs.push({ ...tabs[1], id: 15, windowId: 2 });
+  await assert.rejects(open("open-background"), /AMBIGUOUS_TAB/);
+  assert.deepEqual(calls, []);
 });
 
 test("only explicit foreground open activates the existing tab and window", async () => {
@@ -635,20 +653,99 @@ test("screenshot never activates another tab or returns a capture after a tab sw
   assert.deepEqual(calls, []);
 });
 
-test("foreground-only operations stop if the target becomes hidden during injection", () => {
-  const { run, window } = page();
-  const [term] = run({ action: "controls" }).controls;
-  Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
-  assert.equal(run({ action: "fill", ref: term.ref, value: "wrong" }, url, true).error, "TAB_NOT_CURRENT");
-  assert.equal(window.document.querySelector("#q").value, "");
+test("capture targets the selected tab of its own window even when another window has focus", async () => {
+  const { api, tabs, calls } = mockChrome();
+  tabs[0].windowId = 2;
+  tabs[1].active = true;
+  const png = "data:image/png;base64,iVBORw0KGgo=";
+  const capture = () => dispatch(api, { action: "screenshot", tabId: 7 });
+  api.tabs.captureVisibleTab = async id => {
+    assert.equal(id, 2);
+    await api.windows.onFocusChanged.fire(1);
+    return png;
+  };
+  assert.equal((await capture()).png, png);
+  api.tabs.captureVisibleTab = async () => {
+    await api.tabs.onDetached.fire(7, { oldWindowId: 2 });
+    return png;
+  };
+  await assert.rejects(capture(), /SCREENSHOT_TARGET_CHANGED/);
+  assert.deepEqual(calls, []);
 });
 
-test("a hidden current-page read is discarded if the selected tab changes while injecting", async () => {
+test("paging through controls preserves earlier references until a fresh list or a changed control", () => {
+  const { run, window } = page();
+  window.document.body.insertAdjacentHTML("beforeend", "<button>更多</button>".repeat(50));
+  const first = run({ action: "controls" });
+  const [term, preview] = first.controls;
+  const rest = run({ action: "controls", offset: first.nextOffset });
+  assert.equal(rest.nextOffset, null);
+  assert.equal(run({ action: "fill", ref: term.ref, value: "分页" }).matched, true);
+  window.document.querySelector("#preview").textContent = "已经更改";
+  assert.equal(run({ action: "click", ref: preview.ref }).error, "STALE_REF");
+  run({ action: "controls" });
+  assert.equal(run({ action: "check", ref: term.ref, value: "分页" }).error, "STALE_REF");
+  assert.equal(run({ action: "click", ref: rest.controls[0].ref }).error, "STALE_REF");
+  window.close();
+});
+
+test("a form that navigates on focus or replaces its select cannot produce a false success", () => {
+  const { run, input, window } = page();
+  const [term, , language] = run({ action: "controls" }).controls;
+  const select = window.document.querySelector("select");
+  select.onchange = () => select.replaceWith(window.document.createElement("select"));
+  assert.equal(run({ action: "select", ref: language.ref, value: "中文" }).matched, false);
+  input.onfocus = () => window.history.pushState({}, "", "/another");
+  assert.equal(run({ action: "fill", ref: term.ref, value: "wrong" }).error, "STALE_REF");
+  assert.equal(input.value, "");
+  window.close();
+});
+
+test("switching tabs between controls and actions keeps the form bound to its original tab", async () => {
+  const { api, shared, tabs, grant, calls } = mockChrome();
+  delete shared["site:" + new URL(url).origin];
+  shared.allSites = true;
+  grant.add("https://*/*").add("http://*/*");
+  const act = (action, ref, value) => dispatch(api, { action, tabId: 7, ref, value });
+  const [term, preview, language] = (await act("controls")).controls;
+  tabs[0].active = false;
+  tabs[1].active = true;
+  assert.equal((await act("fill", term.ref, "新项目")).matched, true);
+  assert.equal((await act("check", term.ref, "新项目")).matched, true);
+  assert.equal((await act("select", language.ref, "中文")).matched, true);
+  assert.equal((await act("click", preview.ref)).dispatched, true);
+  assert.equal((await dispatch(api, { action: "wait", tabId: 7, condition: "text", value: "已预览 新项目" })).matched, true);
+  assert.equal(tabs.find(t => t.active).id, 8);
+  assert.ok(calls.every(target => target.tabId === 7));
+  assert.equal((await act("controls")).controls[2].selected, "中文");
+  await assert.rejects(act("click", preview.ref), /STALE_REF/);
+  shared["site:" + new URL(url).origin] = false;
+  await assert.rejects(act("click", preview.ref), /SITE_NOT_SHARED/);
+  delete shared["site:" + new URL(url).origin];
+  grant.delete("https://*/*");
+  grant.delete(pattern);
+  await assert.rejects(act("fill", term.ref, "未授权"), /SITE_NOT_SHARED/);
+});
+
+test("a hidden tab still rejects covered controls and references from a different page", () => {
+  const { run, window, input } = page();
+  Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
+  const [term, preview] = run({ action: "controls" }).controls;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  window.document.elementFromPoint = () => window.document.body;
+  assert.equal(run({ action: "fill", ref: term.ref, value: "wrong" }).error, "CONTROL_COVERED");
+  assert.equal(input.value, "");
+  window.history.pushState({}, "", "/elsewhere");
+  assert.equal(run({ action: "click", ref: preview.ref }).error, "PAGE_CHANGED");
+  assert.equal(run({ action: "click", ref: preview.ref }, window.location.href).error, "STALE_REF");
+  window.close();
+});
+
+test("a read follows its tab ID through a focus change but rejects a navigation", async () => {
   const { api, shared, tabs, grant } = mockChrome();
   delete shared["site:" + new URL(url).origin];
   shared.allSites = true;
-  grant.add("https://*/*");
-  grant.add("http://*/*");
+  grant.add("https://*/*").add("http://*/*");
   const { run, window } = page();
   Object.defineProperty(window.document, "visibilityState", { value: "hidden" });
   const inject = async ({ args }) => [{ frameId: 0, documentId: "d", result: run(...args) }];
@@ -660,7 +757,13 @@ test("a hidden current-page read is discarded if the selected tab changes while 
     tabs[1].active = true;
     return inject(options);
   };
-  await assert.rejects(dispatch(api, { action: "read", tabId: 7 }), /TAB_NOT_CURRENT/);
+  assert.match((await dispatch(api, { action: "read", tabId: 7 })).text, /最后一段/);
+  api.scripting.executeScript = async options => {
+    tabs[0] = { ...tabs[0], url: url + "?new" };
+    return inject(options);
+  };
+  await assert.rejects(dispatch(api, { action: "controls", tabId: 7 }), /PAGE_CHANGED/);
+  window.close();
 });
 
 test("the popup preserves website choices and shows file recovery only on a blocked file", async () => {
@@ -779,10 +882,21 @@ test("scope applies to tabs, direct ID, revocation, ports and navigation", async
   assert.equal(calls.length, 1);
 });
 
-test("navigation in progress is distinguished from a site permission request", async () => {
-  const { api } = mockChrome();
+test("a pending navigation and an unparsed document still block controls", async () => {
+  const { api, tabs, calls } = mockChrome();
+  tabs[0].status = "loading";
+  const { run, window } = page();
+  Object.defineProperty(window.document, "readyState", { value: "loading" });
+  api.scripting.executeScript = async ({ args }) => [{ frameId: 0, documentId: "d", result: run(...args) }];
+  await assert.rejects(dispatch(api, { action: "controls", tabId: 7 }), /PAGE_LOADING/);
+  await assert.rejects(dispatch(api, { action: "wait", tabId: 7, condition: "ready", timeoutMs: 0 }), /WAIT_TIMEOUT/);
+  window.close();
+  api.scripting.executeScript = () => assert.fail("must not inject during navigation");
+  tabs[0].pendingUrl = url + "/redirect";
+  await assert.rejects(dispatch(api, { action: "click", tabId: 7, ref: "prior" }), /PAGE_LOADING/);
   api.tabs.get = async () => ({ id: 7, status: "loading", pendingUrl: url });
   await assert.rejects(dispatch(api, { action: "read", tabId: 7 }), /PAGE_LOADING/);
+  assert.deepEqual(calls, []);
 });
 
 test("manifest declares tab lookup, websites and local files at install with a fixed extension ID", async () => {

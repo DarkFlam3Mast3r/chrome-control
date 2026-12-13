@@ -4,11 +4,11 @@
 
 | 目标或回执 | 操作 |
 | --- | --- |
-| `page` | 使用该 ID 调用 `read-start`、`controls` 和其他网页操作。 |
+| `page` | 使用该 ID 调用 `read-start`、`controls` 和其他网页操作。即使 `selected` 为 false，也可在后台点击和填写。 |
 | `file-permission` | Chrome 限制了本地文件的正文访问。在目标文件标签的弹窗点「扩展详情」，或从 Chrome 管理扩展进入「Chrome 网页控制」，开启「允许访问文件网址」一次，再按原标签 ID 操作。[Chrome 文件访问权限](https://developer.chrome.com/docs/extensions/develop/concepts/declare-permissions#allow-access) |
 | `pdf-candidate` | 网址以 .pdf 结尾。先核实内容；HTML 阅读器可以沿用网页操作。收到 `PDF_VIEWER_REQUIRED` 时使用下面的 PDF 流程。 |
 | `browser-ui` | 常见于 Chrome 设置、扩展管理页、应用商店、其他扩展阅读器和内置新标签页。检查已获授权的 DevTools 会话能否看到指定目标；也可使用已连接的桌面界面。 |
-| `select-or-share` / `site-permission` / `excluded` | 依现有网站选择操作。仅当前标签可用时，保持用户指定的前后台位置。尊重网站排除、文件访问关闭、隐身和浏览器权限对话框。 |
+| `site-permission` / `excluded` | 网站未授权或已排除。尊重网站选择、文件访问关闭、隐身和浏览器权限对话框。 |
 
 ## 阅读 PDF 或操作阅读器
 

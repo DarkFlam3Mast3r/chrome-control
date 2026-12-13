@@ -1,6 +1,6 @@
 ---
 name: chrome-control
-description: Use on Windows to control signed-in Chrome, read links in the background or with the display off, locate or close tabs, operate open local HTML, find PDF or settings tabs, or install the bundled extension.
+description: Use on Windows to control signed-in Chrome, read links, click buttons and fill forms in background tabs or with the display off, locate or close tabs, operate open local HTML, find PDF or settings tabs, or install the bundled extension.
 ---
 
 # 使用现有 Chrome
@@ -31,17 +31,17 @@ description: Use on Windows to control signed-in Chrome, read links in the backg
 
 ## 息屏与长任务
 
-息屏或窗口最小化时优先用扩展读取、等待和查找控件。每条网页操作会临时请求系统保持运行，屏幕可正常关闭。截图依赖当前窗口可见区域，桌面点击需要可用的桌面。遇到冻结或内存回收时，读链接可另用临时页，涉及原页状态时先核实原标签。电脑进入睡眠或休眠后要等系统恢复。
+息屏或窗口最小化时优先用扩展读取、等待、点击和填写。每条网页操作会临时请求系统保持运行，屏幕可正常关闭。截图依赖目标窗口所选标签的可见区域，桌面点击需要可用的桌面。遇到冻结或内存回收时，读链接可另用临时页，涉及原页状态时先核实原标签。电脑进入睡眠或休眠后要等系统恢复。
 
 用户要求跨多步操作持续防止自动睡眠时，用 `chrome.ps1 awake 15` 指定分钟数（1–120）。先查 `status` 的 `data.power.until`，已有定时请求时尊重其期限。由本任务开启的定时请求在结束时用 `chrome.ps1 awake off` 释放，超时或连接断开也会释放。无需更改 Windows 电源计划。
 
 ## 定位已有标签
 
-在 PowerShell 中将 `$cc` 设为本技能的 `scripts/chrome.ps1` 路径。普通网页可从 `& $cc tabs` 取得已允许的标签 ID。用户点名阅读器、PDF、设置页或指定已有标签时，用 `& $cc locate '完整标题或网址'`，用户指当前标签时用 `& $cc locate`。从 `data.tabs` 核对目标、`selected` 和 `route`。多个匹配需要根据网址或窗口区分。定位保持前台位置。
+在 PowerShell 中将 `$cc` 设为本技能的 `scripts/chrome.ps1` 路径。用户点名已有表单、阅读器、PDF 或设置页时，用 `& $cc locate '完整标题或网址'`，指当前标签时用 `& $cc locate`。从 `data.tabs` 核对目标、`selected` 和 `route`。多个匹配需要根据网址或窗口区分。`& $cc tabs` 只列出部分可用标签，已知标签 ID 时可直接使用。
 
 标签定位随扩展安装生效。已打开的本地 HTML 可用 `read-url.ps1 'file:///…'`，也可按标签 ID 读、点、填。仅在收到 `FILE_ACCESS_REQUIRED` 时，引导用户在此扩展详情里开启「允许访问文件网址」，再重试原标签。遇到 `PDF_VIEWER_REQUIRED`、`BROWSER_UI_REQUIRED` 或 `browser-ui`，按目标能力使用已连接的 DevTools 或前台界面。每个任务复用同一连接，并分别使用扩展和 DevTools 各自返回的页面 ID。具体流程见[特殊标签与远程调试](references/tab-types.md)。
 
-全站模式允许操作当前普通网页，也允许在技能为指定链接新建的后台标签上等待、读正文、选句、滚动和列控件。用户选中过该后台标签或它跳转到其他来源后，重新按当前网页及网站授权定位。单独授权的网站可在后台操作。遇到 `TAB_NOT_CURRENT` 时保留用户的前台位置。
+获准访问的网页可在后台直接操作。`selected: false` 只表示标签未在前台。对已有表单，在原标签 ID 上用 `controls` 获取控件，再用同一 ID 点击、填写、选择或核对结果。用户切换标签时继续使用原 ID。页面跳转或表单重绘后，先核对网址、标题和新控件，再决定下一步。网站排除和逐站授权始终有效。
 
 跨 shell 调用保留标签 ID、分页位置和控件引用的实际值。明确需要切到已有标签时，`& $cc focus-tab TAB '刚核对的网址或标题'` 会再次核对目标。用户要求静默时保留当前窗口和标签。
 
@@ -57,7 +57,7 @@ description: Use on Windows to control signed-in Chrome, read links in the backg
 | `read TAB` | 读取当前文档可见正文、标题和实际网址。文章优先选公众号正文、article、main。 |
 | `read-start TAB [原文片段]` | 在原标签等待可读正文，同时取得第一段。可等特定文字出现在正文中。 |
 | `read TAB OFFSET DOCUMENT SNAPSHOT` | 用第一段的 `documentId`、`snapshotId` 和每段的 `nextOffset` 续读，直到 `nextOffset` 为 null。快照到期时从第一段重新读取。 |
-| `controls TAB [OFFSET]` | 获取可见控件的标签、类型和 `ref`。可按 `nextOffset` 翻页，每次列举生成一组新引用。 |
+| `controls TAB [OFFSET]` | 获取可见控件的标签、类型和 `ref`。按 `nextOffset` 连续翻页可沿用前页引用。从头列举会刷新全部引用。 |
 | `click TAB REF` | 点击刚识别的目标，如「展开全文」。随后用 `read`、`controls` 或 `tabs` 核对效果。 |
 | `fill TAB REF '文字'` | 填写普通输入框。返回 `matched` 指示页面当时是否保留该值。 |
 | `check TAB REF '文字'` | 只核对输入框是否仍等于预期文字。填写回执丢失时，可取新引用后核对。 |
@@ -65,7 +65,7 @@ description: Use on Windows to control signed-in Chrome, read links in the backg
 | `select-text TAB '句子' [序号]` | 在正文建立文本选区并返回实际选中的文字。按从 1 开始的序号区分重复句子。阅读器的暂停、继续或朗读按钮仍用 `controls` 定位，再核对页面状态。 |
 | `wait TAB ready [毫秒]` | 等待目标标签载入。默认 8000 毫秒，可指定 0 至 10000。 |
 | `wait TAB text '文字' [毫秒]` / `wait TAB gone '文字' [毫秒]` | 等待可见文字或控件名称出现、消失，包括只有图标的「朗读」按钮。超时返回 `WAIT_TIMEOUT`。 |
-| `screenshot TAB '输出.png'` | 保存 Chrome 当前所选标签的可见区域并返回本地路径和尺寸。目标在后台时保持原位。 |
+| `screenshot TAB '输出.png'` | 保存目标窗口所选标签的可见区域，返回本地路径和尺寸。无需把该窗口切到前台。同一窗口中未选中的标签可用 `read`、`controls` 或 `check` 核实。 |
 | `diff '之前.png' '之后.png' ['差异.png']` | 本地比较同尺寸 PNG，报告变化像素数和包围矩形。可选差异图用亮粉色标出变化像素。输出需用新文件名。 |
 | `scroll TAB down` / `scroll TAB up` | 逐屏滚动网页，按需再次读取懒加载内容。 |
 

@@ -32,7 +32,7 @@ class RendererTest(unittest.TestCase):
         <label>搜索词<input id="term"></label><button id="preview">预览</button>
         <p id="previewText"></p><output id="verdict"></output></main><script>"""
         checks = """
-        const run = args => runOnPage(args, location.href, true);
+        const run = args => runOnPage(args, location.href);
         function expect(condition, message) { if (!condition) throw new Error(message); }
         try {
           const read = run({action:"read"});

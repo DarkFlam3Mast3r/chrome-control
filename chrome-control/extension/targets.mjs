@@ -76,7 +76,7 @@ function matches(tab, text) {
   return tab.url === webUrl(text)?.href || (/^chrome:\/\/[\w-]+$/i.test(text) && tab.url === text + "/");
 }
 
-async function route(api, tab, settings, selected) {
+async function route(api, tab, settings) {
   const url = webUrl(tab.url);
   const file = fileUrl(tab.url);
   if (file) {
@@ -86,10 +86,6 @@ async function route(api, tab, settings, selected) {
     if (settings.records[siteKey(url)] === false) return "excluded";
     const access = await siteAccess(api, url, settings);
     if (access === "none") return "site-permission";
-    if (access === "current-tab" && !selected) {
-      const key = "task:" + tab.id;
-      if ((await api.storage.session.get(key))[key] !== url.origin) return "select-or-share";
-    }
   }
   return /\.pdf$/i.test((file || url).pathname) ? "pdf-candidate" : "page";
 }
@@ -109,7 +105,7 @@ export async function locateTabs(api, text) {
     const title = inline.test(tab.title || "") ? undefined : tab.title;
     return { id: tab.id, windowId: tab.windowId, index: tab.index, title, url, selected, pinned: Boolean(tab.pinned),
       frozen: Boolean(tab.frozen), discarded: Boolean(tab.discarded),
-      route: await route(api, tab, settings, selected) };
+      route: await route(api, tab, settings) };
   }));
   return { tabs };
 }
