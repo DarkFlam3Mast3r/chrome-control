@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "minimum_chrome_version": "109",
   "name": "Chrome 网页控制",
-  "version": "1.5.1",
-  "description": "让本地 Agent 按标题或网址查找 Chrome 标签页，在后台阅读网页、点击按钮、填写表单、选择下拉选项和核对表单值。支持息屏阅读、读完自动关闭临时标签页、等待文字出现或消失、选中原句、逐屏滚动、截取可见区域和对比截图。",
+  "version": "1.6.0",
+  "description": "让本地 Agent 按标题或网址查找 Chrome 标签页，在后台阅读网页、点击按钮、填写表单、选择下拉选项、核对表单值和预填 Monaco 编辑器。支持息屏阅读、读完自动关闭临时标签页、等待文字出现或消失、选中原句、逐屏滚动、截取可见区域和对比截图。",
   "icons": {
     "16": "icons/tab-pointer-16.png",
     "32": "icons/tab-pointer-32.png",

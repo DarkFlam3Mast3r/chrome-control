@@ -7,6 +7,7 @@ import { dispatch } from "../chrome-control/extension/commands.mjs";
 import { createSession } from "../chrome-control/extension/session.mjs";
 import { releaseTemporaryTab, trackTabChange } from "../chrome-control/extension/targets.mjs";
 import { runOnPage } from "../chrome-control/extension/page.mjs";
+import { editMonaco } from "../chrome-control/extension/monaco.mjs";
 import { accessSettings } from "../chrome-control/extension/sites.mjs";
 
 const fixture = `<title>示例文章</title><nav>导航</nav><article><h1>城市观察</h1>
@@ -216,6 +217,80 @@ function mockChrome() {
   };
   return { api, calls, grant, shared, tabs };
 }
+
+test("Monaco controls hide the input buffer, model URI and text, and go stale on a model swap", () => {
+  const { run, window } = page();
+  window.document.body.innerHTML = '<div data-mode-id="pgsql"><div class="monaco-editor" data-uri="inmemory://private">' +
+    'draft contents<textarea class="inputarea">buffer</textarea></div></div>';
+  const fields = run({ action: "controls" }).controls;
+  assert.equal(fields.length, 1);
+  assert.equal(fields[0].role, "code-editor");
+  assert.equal(fields[0].type, "monaco");
+  assert.equal(fields[0].language, "pgsql");
+  assert.doesNotMatch(JSON.stringify(fields), /private|draft contents|buffer/);
+  const request = { action: "fill", ref: fields[0].ref, value: "select 1;" };
+  assert.equal(run(request).monacoUri, "inmemory://private");
+  window.document.querySelector(".monaco-editor").dataset.uri = "inmemory://other";
+  assert.equal(run(request).error, "STALE_REF");
+  assert.equal(window.document.querySelector("textarea").value, "buffer");
+  window.close();
+});
+
+test("Monaco actions require a unique visible editor and use only the public editor API", () => {
+  const { window } = page();
+  const uri = "inmemory://local";
+  const root = window.document.createElement("div");
+  root.className = "monaco-editor";
+  root.dataset.uri = uri;
+  window.document.body.append(root);
+  const invoke = window.eval("(" + editMonaco.toString() + ")");
+  const fill = () => invoke("fill", url, uri, "select 1;");
+  assert.equal(fill().error, "EDITOR_UNAVAILABLE");
+  let edits = 0;
+  const model = { uri, isDisposed: () => false, getValue: () => "draft", getFullModelRange: () => ({}) };
+  const editor = { getModel: () => model, getDomNode: () => root, getRawOptions: () => ({ readOnly: true }),
+    pushUndoStop() {}, executeEdits() { edits++; return false; } };
+  window.monaco = { editor: { getEditors: () => [editor] } };
+  assert.equal(invoke("run", url, uri, "").error, "UNKNOWN_ACTION");
+  assert.equal(invoke("check", url, uri, "draft").matched, true);
+  assert.equal(fill().error, "EDITOR_READ_ONLY");
+  editor.getRawOptions = () => ({});
+  root.hidden = true;
+  assert.equal(fill().error, "STALE_REF");
+  root.hidden = false;
+  const copy = root.cloneNode(true);
+  window.document.body.append(copy);
+  assert.equal(fill().error, "AMBIGUOUS_EDITOR");
+  copy.remove();
+  assert.equal(edits, 0);
+  assert.equal(fill().error, "EDITOR_REJECTED");
+  assert.equal(edits, 1);
+  window.close();
+});
+
+test("only a verified Monaco reference can request the fixed main-world adapter on the same document", async () => {
+  const { api, shared } = mockChrome();
+  const { run, window } = page();
+  window.document.body.innerHTML = '<div class="monaco-editor" data-uri="inmemory://editor"></div>';
+  let applications = 0;
+  api.scripting.executeScript = async ({ func, target, args, world }) => {
+    if (world === "ISOLATED") return [{ frameId: 0, documentId: "the-doc", result: run(...args) }];
+    assert.equal(world, "MAIN");
+    assert.equal(func, editMonaco);
+    assert.deepEqual(target, { tabId: 7, documentIds: ["the-doc"] });
+    assert.deepEqual(args, ["fill", url, "inmemory://editor", "select 1;"]);
+    applications++;
+    return [{ frameId: 0, documentId: "the-doc", result: { matched: true, unexpected: "page data" } }];
+  };
+  const { ref } = (await dispatch(api, { action: "controls", tabId: 7 })).controls[0];
+  const fill = ref => dispatch(api, { action: "fill", tabId: 7, ref, value: "select 1;" });
+  await assert.rejects(fill("stale"), /STALE_REF/);
+  assert.deepEqual(await fill(ref), { matched: true, editor: "monaco", documentId: "the-doc" });
+  shared["site:" + new URL(url).origin] = false;
+  await assert.rejects(fill(ref), /SITE_NOT_SHARED/);
+  assert.equal(applications, 1);
+  window.close();
+});
 
 test("global access requires browser consent and keeps unrelated pages out of the default list", async () => {
   const { api, grant, shared, tabs } = mockChrome();

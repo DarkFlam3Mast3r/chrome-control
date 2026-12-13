@@ -1,6 +1,6 @@
 ---
 name: chrome-control
-description: Use on Windows to control signed-in Chrome, read links, click buttons and fill forms in background tabs or with the display off, locate or close tabs, operate open local HTML, find PDF or settings tabs, or install the bundled extension.
+description: Use on Windows to control signed-in Chrome, read links, click buttons, fill forms and Monaco editors (including Supabase SQL) in background tabs or with the display off, locate or close tabs, operate open local HTML, find PDF or settings tabs, or install the bundled extension.
 ---
 
 # 使用现有 Chrome
@@ -59,8 +59,8 @@ description: Use on Windows to control signed-in Chrome, read links, click butto
 | `read TAB OFFSET DOCUMENT SNAPSHOT` | 用第一段的 `documentId`、`snapshotId` 和每段的 `nextOffset` 续读，直到 `nextOffset` 为 null。快照到期时从第一段重新读取。 |
 | `controls TAB [OFFSET]` | 获取可见控件的标签、类型和 `ref`。按 `nextOffset` 连续翻页可沿用前页引用。从头列举会刷新全部引用。 |
 | `click TAB REF` | 点击刚识别的目标，如「展开全文」。随后用 `read`、`controls` 或 `tabs` 核对效果。 |
-| `fill TAB REF '文字'` | 填写普通输入框。返回 `matched` 指示页面当时是否保留该值。 |
-| `check TAB REF '文字'` | 只核对输入框是否仍等于预期文字。填写回执丢失时，可取新引用后核对。 |
+| `fill TAB REF '文字'` | 填写普通输入框或替换 Monaco 编辑器全文。返回 `matched` 指示页面当时是否保留该值。 |
+| `check TAB REF '文字'` | 核对输入框或 Monaco 全文是否等于预期文字。填写回执丢失时，可取新引用后核对。 |
 | `select TAB REF '选项'` | 用唯一的可见标签或值选中单选下拉框的选项。 |
 | `select-text TAB '句子' [序号]` | 在正文建立文本选区并返回实际选中的文字。按从 1 开始的序号区分重复句子。阅读器的暂停、继续或朗读按钮仍用 `controls` 定位，再核对页面状态。 |
 | `wait TAB ready [毫秒]` | 等待目标标签载入。默认 8000 毫秒，可指定 0 至 10000。 |
@@ -74,3 +74,11 @@ description: Use on Windows to control signed-in Chrome, read links, click butto
 遇到 `STALE_REF` 或导航改变，重新定位同一标签和控件。点击、填写、打开页面后若响应中断，先检查实际状态，再决定是否重试。验证页、登录页或只有标题的页面要按实际内容报告，不能算作已读正文。
 
 扩展尚未启用时，可以检查当前会话已连接的 Chrome 标签或普通 Chrome 窗口。用户撤销或拒绝某个网站的扩展授权时，尊重这个选择。如果 Chrome 确实不可用，读取任务可按用户偏好尝试其他已连接浏览器，并说明实际使用的浏览器；对网页的写操作须核实目标会话。
+
+## Monaco 与 Supabase SQL 编辑器
+
+1. 核对项目和目标草稿。在原标签调用 `controls`，选择 `type: "monaco"` 对应的 `ref`。Supabase 的 SQL 编辑器通常标记为 `pgsql`。页面刚加载时等编辑器出现，忽略内部输入缓冲区。
+2. 预填新查询前用 `& $cc check $tabId $ref ''` 确认空白。已有内容时保留原稿，除非用户明确要求替换。用 `& $cc fill $tabId $ref $sql` 写入多行文本，单次最多 16000 个 UTF-16 代码单元。网站可能自动保存草稿。
+3. 首次编辑可能改变网址。重新核对同一项目和标签，取新的 `controls` 引用再用 `& $cc check $tabId $newRef $sql` 比对全文。换行符按 LF 统一。遇到页面变化或回执中断先核对，避免重复写入。
+
+预填和执行 SQL 是两步。只要求预填时停在核对结果，不触发 Run 或快捷键。遇到只读、编辑器不明确或接口不可用时，见[连接诊断](references/setup.md#连接诊断)。避免把凭据或私有查询放进网址。

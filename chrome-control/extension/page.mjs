@@ -14,7 +14,8 @@ export function runOnPage(command, expectedUrl, requireParsed = false) {
   }
 
   const { action, ref, value, offset = 0 } = command;
-  const controlSelector = "a[href],button,input,textarea,select,summary,[role='button'],[role='link']," +
+  const monacoSelector = ".monaco-editor[data-uri]";
+  const controlSelector = monacoSelector + ",a[href],button,input,textarea,select,summary,[role='button'],[role='link']," +
     "[role='checkbox'],[role='tab'],[role='switch'],[contenteditable]:not([contenteditable='false'])";
   if (action === "wait") {
     const condition = command.condition;
@@ -182,11 +183,17 @@ export function runOnPage(command, expectedUrl, requireParsed = false) {
   }
 
   function eligible(el) {
+    // Monaco's hidden input buffer holds only part of the current text model.
+    if (el.matches(".monaco-editor textarea.inputarea, .monaco-editor .native-edit-context")) return false;
     return visible(el) && !el.matches(":disabled, [aria-disabled='true'], [readonly]") &&
       !el.matches("input[type='hidden'], input[type='password'], input[type='file']") &&
       !/(?:^|\s)(?:current-password|new-password|one-time-code|cc-\S+)(?:\s|$)/i.test(el.autocomplete || "");
   }
   function label(el) {
+    if (el.matches(monacoSelector)) {
+      const language = el.parentElement?.getAttribute("data-mode-id");
+      return (el.getAttribute("aria-label") || (language ? "Monaco · " + language : "Monaco")).slice(0, 180);
+    }
     const labelledBy = (el.getAttribute("aria-labelledby") || "").split(/\s+/)
       .map(id => document.getElementById(id)?.textContent || "").join(" ").trim();
     const labels = el.labels ? [...el.labels].map(item => item.innerText || "").join(" ") : "";
@@ -197,7 +204,8 @@ export function runOnPage(command, expectedUrl, requireParsed = false) {
   }
   function identity(el) {
     return JSON.stringify([el.tagName, el.type, el.getAttribute("role"), label(el), el.name,
-      el.href || "", el.getAttribute("formaction"), el.form?.action || "", el.form?.method || ""]);
+      el.href || "", el.getAttribute("formaction"), el.form?.action || "", el.form?.method || "",
+      el.matches(monacoSelector) ? el.getAttribute("data-uri") : null]);
   }
   if (action === "controls") {
     const items = [...document.querySelectorAll(controlSelector)].filter(eligible);
@@ -209,6 +217,11 @@ export function runOnPage(command, expectedUrl, requireParsed = false) {
       const ref = token + "." + (offset + i);
       entries.set(ref, { el, identity: identity(el) });
       const control = { ref, role: el.getAttribute("role") || el.localName, label: label(el) };
+      if (el.matches(monacoSelector)) {
+        control.role = "code-editor";
+        control.type = "monaco";
+        control.language = el.parentElement?.getAttribute("data-mode-id") || "";
+      }
       if (el.tagName === "INPUT") control.type = el.type;
       if (["checkbox", "radio"].includes(el.type)) control.checked = el.checked;
       if (el.tagName === "SELECT") {
@@ -253,6 +266,11 @@ export function runOnPage(command, expectedUrl, requireParsed = false) {
     return { matched: el.isConnected && snapshot.url === location.href && el.options[el.selectedIndex] === options[0] };
   }
   if (action !== "fill" && action !== "check") return { error: "UNKNOWN_ACTION" };
+  if (el.matches(monacoSelector)) {
+    const uri = el.getAttribute("data-uri");
+    if (!uri) return { error: "EDITOR_UNAVAILABLE" };
+    return { monacoUri: uri };
+  }
   const isInput = el.tagName === "INPUT" && ["text", "search", "url", "email", "tel", "number"].includes(el.type);
   if (!isInput && el.tagName !== "TEXTAREA" && !el.isContentEditable) return { error: "EXPECTED_TEXT_FIELD" };
   if (action === "check") return { matched: (el.isContentEditable ? el.innerText : el.value) === value };

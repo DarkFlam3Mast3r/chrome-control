@@ -16,6 +16,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MONACO = (ROOT / "tests/node_modules/monaco-editor/min/vs").resolve()
 WORKER = """
 import { createSession } from "./session.mjs";
 import "./worker.mjs";
@@ -101,6 +102,33 @@ chrome.runtime.onInstalled.addListener(async () => {
     }
     const project = await quiet("/project");
     const backgroundForm = await previewProject(project.tabId,"新项目");
+    const sql = await quiet("/sql/new");
+    const edit = (action, options={}) => call({action,tabId:sql.tabId,...options});
+    await edit("wait",{condition:"text",value:"original",timeoutMs:10000});
+    const fields = (await edit("controls")).controls;
+    const editors = fields.filter(c=>c.type==="monaco");
+    if (editors.length!==2) throw new Error("Editor count "+editors.length);
+    const value = "select '仅预填' as message;\\r\\n-- second line";
+    let ref = editors[1].ref;
+    const empty = await edit("check",{ref,value:""});
+    const filled = await edit("fill",{ref,value});
+    await located(base+"/sql/local-draft");
+    const current = (await edit("controls")).controls.filter(c=>c.type==="monaco");
+    ref = current[1].ref;
+    const checked = await edit("check",{ref,value});
+    const different = await edit("check",{ref,value:"select 2;"});
+    const repeated = await edit("fill",{ref,value});
+    let readOnly;
+    try { await edit("fill",{ref:current[0].ref,value}); }
+    catch (e) { readOnly=e.message; }
+    const [stateFrame] = await chrome.scripting.executeScript({target:{tabId:sql.tabId},
+      func:()=>JSON.parse(document.querySelector("#state").textContent)});
+    const actual = stateFrame.result;
+    const monacoForm = current[1].language==="pgsql" && empty.matched && filled.matched &&
+      checked.matched && !different.matched && repeated.matched &&
+      readOnly==="EDITOR_READ_ONLY" && actual.reference==="original" && actual.changes===1 &&
+      actual.draft.replaceAll("\\r\\n","\\n")===value.replaceAll("\\r\\n","\\n") && actual.runs===0 &&
+      (await state(sql.tabId))[0].result==="hidden";
     await chrome.windows.update(writing.windowId,{state:"minimized"});
     for (let i=0;i<20 && (await state(writing.id))[0].result!=="hidden";i++) {
       await new Promise(r=>setTimeout(r,100));
@@ -120,7 +148,7 @@ chrome.runtime.onInstalled.addListener(async () => {
     const timed = await call({action:"awake",minutes:1});
     const released = await call({action:"awake",minutes:0});
     result = {allSites,stayed:front.id===writing.id, switches, read:read.text, wait:wait.matched,
-      backgroundForm, existingForm, sameForm:reopened.reused && reopened.tabId===original.id,
+      backgroundForm, existingForm, monacoForm, sameForm:reopened.reused && reopened.tabId===original.id,
       power:timed.holding && !released.holding,
       tempClosed:tempRead.text==="第一句，最后一句。" && closed.closed && !remaining,
       kept:existing.reused && existing.tabId===target.tabId && !existing.closeToken && reread.text===read.text,
@@ -148,6 +176,7 @@ class TabFocusTest(unittest.TestCase):
         executable = os.environ.get("CHROME_FOR_TESTING")
         if not executable:
             self.skipTest("Set CHROME_FOR_TESTING to a browser supporting unpacked test extensions.")
+        self.assertTrue((MONACO / "loader.js").is_file(), "Run npm ci --prefix tests first.")
         verdict = Queue()
         gates = {key: Event() for key in ("slow", "text", "image")}
 
@@ -157,7 +186,16 @@ class TabFocusTest(unittest.TestCase):
 
             def do_GET(self):
                 mime = "text/html; charset=utf-8"
-                if self.path == "/slow":
+                if self.path.startswith("/vs/"):
+                    path = (MONACO / self.path[4:].split("?")[0]).resolve()
+                    types = {".js":"text/javascript", ".css":"text/css", ".ttf":"font/ttf"}
+                    if MONACO not in path.parents or path.suffix not in types or not path.is_file():
+                        self.send_error(404)
+                        return
+                    body, mime = path.read_bytes(), types[path.suffix]
+                elif self.path == "/sql/new":
+                    body = (ROOT / "tests/monaco.html").read_bytes()
+                elif self.path == "/slow":
                     gates["slow"].wait(12)
                     body = "<article>慢速打开</article>"
                 elif self.path in ("/project", "/project?existing"):
@@ -192,7 +230,7 @@ class TabFocusTest(unittest.TestCase):
                 else:
                     body = ("<title>写文档</title><p>草稿尚未发送</p><textarea>保留的草稿</textarea>" if self.path == "/writing" else
                             "<title>文章</title><article>第一句，<b>第二</b>句是结尾。</article>")
-                data = body.encode("utf-8")
+                data = body if isinstance(body, bytes) else body.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(data)))
@@ -221,7 +259,8 @@ class TabFocusTest(unittest.TestCase):
             extension = folder / "extension"
             extension.mkdir()
             source = ROOT / "chrome-control/extension"
-            for name in ("commands.mjs", "sites.mjs", "targets.mjs", "page.mjs", "screenshot.mjs", "worker.mjs", "session.mjs"):
+            for name in ("commands.mjs", "sites.mjs", "targets.mjs", "page.mjs", "monaco.mjs",
+                         "screenshot.mjs", "worker.mjs", "session.mjs"):
                 shutil.copyfile(source / name, extension / name)
             base = "http://127.0.0.1:" + str(server.server_port)
             shipped = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
@@ -257,7 +296,7 @@ class TabFocusTest(unittest.TestCase):
                 server.shutdown()
                 worker.join()
             self.assertEqual(result, {"allSites": True, "stayed": True, "switches": [], "read": "第一句，第二句是结尾。", "wait": True,
-                                     "backgroundForm": True, "existingForm": True, "sameForm": True,
+                                     "backgroundForm": True, "existingForm": True, "sameForm": True, "monacoForm": True,
                                      "power": True, "tempClosed": True, "kept": True,
                                      "selection": "第二句", "reused": True, "shot": "SCREENSHOT_TAB_NOT_VISIBLE",
                                      "samePendingTab": True, "placeholder": "CONTENT_NOT_READY", "loading": "loading",

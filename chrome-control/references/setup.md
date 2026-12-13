@@ -80,6 +80,9 @@ try {
 | `PAGE_LOADING`、`PAGE_CHANGED`、`STALE_REF` | 导航中或文档还未解析时，先等目标文字出现。控件已就绪时可直接操作，无需等图片下载。页面变化后核对标签 ID、实际网址和标题，再取一份正文或控件列表。 |
 | `OUTCOME_UNKNOWN`、`PIPE_ERROR` 或脚本注入在导航中断开 | 用 `tabs`、`read` 或 `controls` 核实页面是否已执行动作，尤其是会提交数据的按钮。 |
 | `CONTROL_COVERED` | 页面有其他元素遮住目标。检查弹窗或当前布局，再选择用户实际可操作的控件。 |
+| `EDITOR_UNAVAILABLE` | 页面尚未加载 Monaco，或未公开 `monaco.editor.getEditors()`。先等编辑器就绪，再重新获取控件。编辑器在 iframe 内时，当前扩展无法直接操作。 |
+| `AMBIGUOUS_EDITOR` | 多个编辑器共用同一模型标识。关闭对比视图或定位到独立草稿后再核实。 |
+| `EDITOR_READ_ONLY` / `EDITOR_REJECTED` | 编辑器只读或拒绝写入。保留原稿，检查是否选中了只读示例、其他人的共享片段或对比视图。 |
 
 **Codex 沙箱中的链接读取。** 使用已安装技能中的固定脚本，将示例中的路径和网址替换为实际值。网址作为单独的字面参数传入。
 

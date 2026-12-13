@@ -1,5 +1,6 @@
 import { accessSettings, fileAccess, filePattern, fileUrl, hostPattern, isOrdinaryPage, requireFileAccess, sharedSites, siteAccess, siteKey, webUrl } from "./sites.mjs";
 import { runOnPage } from "./page.mjs";
+import { editMonaco } from "./monaco.mjs";
 import { captureViewport } from "./screenshot.mjs";
 import { closeTab, focusTab, isTemporaryTab, locateTabs, reserveTemporaryTab } from "./targets.mjs";
 
@@ -181,12 +182,26 @@ async function runOnce(api, command) {
   });
   if (!frame || frame.frameId !== 0 || !frame.result) throw new Error("NO_PAGE_RESULT");
   if (frame.result.error) throw new Error(frame.result.error);
+  let data = frame.result;
+  if (data.monacoUri) {
+    // An isolated-world reference, URL and document must match before entering
+    // the page context. Never send arbitrary commands or return page objects.
+    if (!frame.documentId || !["fill", "check"].includes(command.action)) throw new Error("STALE_REF");
+    const [edited] = await api.scripting.executeScript({
+      target: { tabId: tab.id, documentIds: [frame.documentId] }, world: "MAIN", injectImmediately: true,
+      func: editMonaco, args: [command.action, url.href, data.monacoUri, command.value]
+    });
+    if (edited?.frameId !== 0 || edited.documentId !== frame.documentId || !edited.result) throw new Error("NO_PAGE_RESULT");
+    if (edited.result.error) throw new Error(edited.result.error);
+    if (typeof edited.result.matched !== "boolean") throw new Error("NO_PAGE_RESULT");
+    data = { editor: "monaco", matched: edited.result.matched };
+  }
   if (reads.has(command.action)) {
     // Follow the requested tab even if the user selects a different one.
     const after = await api.tabs.get(tab.id);
     if (after?.url !== tab.url || after.pendingUrl) throw new Error("PAGE_CHANGED");
   }
-  return { ...frame.result, documentId: frame.documentId };
+  return { ...data, documentId: frame.documentId };
 }
 
 async function waitForPage(api, command) {

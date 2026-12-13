@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local Monaco form</title>
+<style>.host {width: 520px; height: 150px}</style>
+<div id="readonly" class="host"></div>
+<div id="draft" class="host"></div>
+<button id="run" type="button">Run</button>
+<output id="state">Loading</output>
+<script src="/vs/loader.js"></script>
+<script>
+  require.config({ paths: { vs: "/vs" } });
+  require(["vs/editor/editor.main"], () => {
+    const create = (id, options) => monaco.editor.create(document.getElementById(id), {
+      language: "pgsql", minimap: { enabled: false }, ...options
+    });
+    const reference = create("readonly", { value: "original", readOnly: true, domReadOnly: true });
+    const draft = create("draft", { value: "" });
+    let changes = 0, runs = 0;
+    function report() {
+      document.querySelector("#state").textContent = JSON.stringify({
+        draft: draft.getValue(), reference: reference.getValue(), changes, runs
+      });
+    }
+    draft.onDidChangeModelContent(() => {
+      changes++;
+      // A new Supabase snippet receives a different URL on the first edit.
+      if (changes === 1) history.replaceState(null, "", "/sql/local-draft");
+      report();
+    });
+    document.querySelector("#run").onclick = () => { runs++; report(); };
+    report();
+    document.title = "Ready";
+  });
+</script>

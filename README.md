@@ -65,6 +65,12 @@
 
 本地 HTML 在 Chrome 中打开后，即可按标题或网址定位。如果第一次读文件时 Chrome 限制访问，在该文件标签的弹窗点「扩展详情」，开启「允许访问文件网址」一次。PDF、其他扩展阅读器和 Chrome 设置页也可直接定位。读取 PDF 正文或操作特殊界面时，取决于助手已接入的 PDF、DevTools 或桌面工具。[特殊标签与远程调试](chrome-control/references/tab-types.md)
 
+## 在 Supabase 中预填 SQL
+
+可以告诉 Agent「在指定项目的空白 SQL 草稿中填入这段查询，核对全文，先别运行」。[Supabase SQL 编辑器](https://github.com/supabase/supabase/blob/master/apps/studio/components/interfaces/SQLEditor/MonacoEditor.tsx)使用 Monaco。扩展通过[编辑器的公开接口](https://microsoft.github.io/monaco-editor/typedoc/interfaces/editor_editor_api.editor.IStandaloneCodeEditor.html)替换全文并比对结果，支持多行文本和撤销。填写本身不会触发 Run，网站可能自动保存草稿。
+
+适用于顶层网页中公开 Monaco 接口的编辑器。直接填写无需把 SQL 放进网址。具体操作见[编辑器说明](chrome-control/SKILL.md#monaco-与-supabase-sql-编辑器)。
+
 ## 从旧版更新
 
 用新版 `chrome-control` 文件夹中的内容覆盖原安装目录，运行 `scripts\setup.ps1 -UpdateOnly`，然后在 `chrome://extensions` 刷新「Chrome 网页控制」。若 Chrome 提示权限有变化，确认后启用扩展。原有的网站模式和排除项会保留。安装位置、逐站授权、错误码和卸载步骤见[安装与连接](chrome-control/references/setup.md)。
